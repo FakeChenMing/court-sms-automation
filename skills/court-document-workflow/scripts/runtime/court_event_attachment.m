@@ -172,6 +172,66 @@ static int BoundedAttachmentReadback(int (^attempt)(void), void (^pause)(NSTimeI
     return 75;
 }
 
+// Ownership is proven by the actual object added in this transaction and by its
+// unique UUID and content in the newly fetched event. Uncertain ownership is omitted.
+static NSArray *NewWorkflowAttachments(NSArray *added, NSArray *before, NSArray *after) {
+    NSMutableArray *owned=[NSMutableArray array];
+    for (NSDictionary *entry in added) {
+        NSString *identifier=AttachmentIdentifier(entry[@"attachment"]);
+        NSString *sha=entry[@"source"][@"sha256"], *name=entry[@"source"][@"file_name"];
+        if (!identifier.length || !sha.length || !name.length) continue;
+        BOOL existed=NO;
+        for (NSDictionary *item in before) {
+            if ([item[@"attachment_uuid"] isEqual:identifier] || [item[@"sha256"] isEqual:sha]
+                || [item[@"file_name"] isEqual:name]) { existed=YES; break; }
+        }
+        if (existed) continue;
+        NSUInteger idCount=0, hashCount=0; BOOL exact=NO;
+        for (NSDictionary *item in after) {
+            BOOL sameID=[item[@"attachment_uuid"] isEqual:identifier], sameSHA=[item[@"sha256"] isEqual:sha];
+            if (sameID) idCount++;
+            if (sameSHA) hashCount++;
+            if (sameID && sameSHA && [item[@"file_name"] isEqual:name]) exact=YES;
+        }
+        if (exact && idCount==1 && hashCount==1)
+            [owned addObject:@{@"attachment_uuid":identifier,@"sha256":sha,@"file_name":name}];
+    }
+    return owned;
+}
+
+static BOOL SameAlarms(NSArray *left, NSArray *right) {
+    if (![left isKindOfClass:NSArray.class] || ![right isKindOfClass:NSArray.class] || left.count!=right.count) return NO;
+    NSCountedSet *first=[NSCountedSet setWithArray:left], *second=[NSCountedSet setWithArray:right];
+    for (id alarm in first) if ([first countForObject:alarm]!=[second countForObject:alarm]) return NO;
+    return YES;
+}
+
+static BOOL IsFutureRepair(NSDictionary *plan) {
+    return [plan[@"repair_authorization_id"] isEqual:@"court-sms-future-upload-once-v1"];
+}
+
+static BOOL ValidFutureRepair(NSDictionary *plan, NSArray *sources, NSArray *inventory) {
+    NSArray *requests=plan[@"repair_attachments"];
+    if (![requests isKindOfClass:NSArray.class] || requests.count!=1 || sources.count!=1
+        || ![requests[0] isKindOfClass:NSDictionary.class] || ![plan[@"expected_alarms"] isKindOfClass:NSArray.class]
+        || ![plan[@"event_key"] isKindOfClass:NSString.class] || ![plan[@"event_key"] length]
+        || ![plan[@"notes"] isKindOfClass:NSString.class]) return NO;
+    NSString *marker=[@"法院材料事项ID：" stringByAppendingString:plan[@"event_key"]];
+    if (![[plan[@"notes"] componentsSeparatedByString:@"\n"] containsObject:marker]) return NO;
+    NSDictionary *req=requests[0], *source=sources[0];
+    if (![req[@"source_path"] isEqual:source[@"source_path"]] || ![req[@"sha256"] isEqual:source[@"sha256"]]) return NO;
+    NSUInteger matches=0; BOOL exact=NO;
+    for (NSDictionary *item in inventory) {
+        if ([item[@"sha256"] isEqual:source[@"sha256"]]) {
+            matches++;
+            exact=[item[@"attachment_uuid"] isEqual:req[@"attachment_uuid"]]
+                && [item[@"file_name"] isEqual:[source[@"source_path"] lastPathComponent]]
+                && [item[@"remote_available"] isEqual:@NO];
+        }
+    }
+    return matches==1 && exact;
+}
+
 static BOOL SameInventory(NSArray *left, NSArray *right) {
     return [left isKindOfClass:[NSArray class]] && [right isKindOfClass:[NSArray class]]
         && left.count==right.count && [[NSSet setWithArray:left] isEqualToSet:[NSSet setWithArray:right]];
@@ -202,8 +262,9 @@ static BOOL RepairCaseMatches(NSDictionary *plan) {
 static NSArray *PrepareAttachmentRepairs(EKEvent *event, NSDictionary *plan, NSArray *sources, NSString **failure) {
     NSArray *inventory=AttachmentInventory(event), *requested=plan[@"repair_attachments"];
     NSString *authorization=@"operator-reviewed-local-upload-repair-v1";
-    if (![plan[@"repair_authorization_id"] isEqual:authorization]
-        || ![plan[@"operator_confirmed_local_repair"] isEqual:@YES]
+    BOOL authorized=IsFutureRepair(plan) ? ValidFutureRepair(plan,sources,inventory)
+        : ([plan[@"repair_authorization_id"] isEqual:authorization] && [plan[@"operator_confirmed_local_repair"] isEqual:@YES]);
+    if (!authorized
         || !RepairCaseMatches(plan) || ![AttachmentSyncScope(event.calendar) isEqual:@"icloud"]
         || !SameInventory(inventory,plan[@"expected_attachment_inventory"])
         || ![requested isKindOfClass:[NSArray class]] || requested.count==0) {
@@ -353,11 +414,19 @@ static int CourtReviewSync(const char *fileArgument, BOOL inspectOnly, BOOL repa
         BOOL exactUID=repairLocalUpload || (inspectOnly && [plan[@"exact_uid_inspection"] boolValue]);
         EKEvent *event=ReviewEvent(store,calendar,plan,exactUID,&failure);
         if (!event) { fprintf(stderr,"%s\n",failure.UTF8String); return 70; }
+        BOOL futureRepair=repairLocalUpload && IsFutureRepair(plan);
         NSArray *beforeAlarms=AlarmSnapshot(event);
+        NSDate *initialModification=event.lastModifiedDate;
+        NSNumber *expectedOffset=plan[@"alarm_minutes"];
+        if (futureRepair && (!SameAlarms(beforeAlarms,plan[@"expected_alarms"])
+            || (expectedOffset && expectedOffset!=(id)[NSNull null] && !ContainsAlarm(beforeAlarms,expectedOffset)))) {
+            fprintf(stderr,"重传前既有提醒与快照不符，未保存\n"); return 78;
+        }
         NSArray<EKAlarm *> *originalAlarms=[event.alarms copy];
         BOOL changed=NO;
         if (!ReviewAttachments(event)) { fprintf(stderr,"当前系统不支持附件核验\n"); return 71; }
         NSArray *beforeInventory=AttachmentInventory(event), *repairs=nil;
+        NSMutableArray *added=[NSMutableArray array];
         if (!inspectOnly && !repairLocalUpload) for (NSDictionary *source in sources) {
             if (HasUnreadableSameNameAttachment(source,beforeInventory)) {
                 fprintf(stderr,"已有同名附件内容暂不可核验，禁止重复添加\n");return 80;
@@ -386,11 +455,24 @@ static int CourtReviewSync(const char *fileArgument, BOOL inspectOnly, BOOL repa
                 id attachment=SendId([cls alloc],@"initWithFilepath:",[NSURL fileURLWithPath:source[@"source_path"]]);
                 if (!attachment) { fprintf(stderr,"PDF附件创建失败\n"); return 71; }
                 SendVoid(event,@"addAttachment:",attachment); changed=YES;
+                [added addObject:@{@"attachment":attachment,@"source":source}];
             }
         }
         NSNumber *wantedAlarm=plan[@"alarm_minutes"];
         if (wantedAlarm && wantedAlarm != (id)[NSNull null] && !ContainsAlarm(beforeAlarms,wantedAlarm) && !inspectOnly && !repairLocalUpload) {
             [event addAlarm:[EKAlarm alarmWithRelativeOffset:wantedAlarm.doubleValue*60.0]]; changed=YES;
+        }
+        if (futureRepair) {
+            // Check a fresh snapshot immediately before the only save.
+            EKEventStore *guardStore=[[EKEventStore alloc] init];
+            EKCalendar *guardCalendar=CalendarNamed(guardStore,calendar.title);
+            EKEvent *current=guardCalendar ? ReviewEvent(guardStore,guardCalendar,plan,YES,&failure) : nil;
+            BOOL sameModification=current && ((current.lastModifiedDate==nil && initialModification==nil)
+                || [current.lastModifiedDate isEqual:initialModification]);
+            if (!sameModification || !SameInventory(beforeInventory,AttachmentInventory(current))
+                || !SameAlarms(beforeAlarms,AlarmSnapshot(current))) {
+                fprintf(stderr,"重传前日程已改变，未保存\n"); return 78;
+            }
         }
         if (changed && ![store saveEvent:event span:EKSpanThisEvent commit:YES error:&error]) {
             fprintf(stderr,"附件或提醒保存失败: %s\n",error.localizedDescription.UTF8String); return 72;
@@ -426,7 +508,13 @@ static int CourtReviewSync(const char *fileArgument, BOOL inspectOnly, BOOL repa
         if (!repairLocalUpload && !ExistingAttachmentsPreserved(beforeInventory,afterInventory)) {
             fprintf(stderr,"既有附件完整性未通过回读，禁止继续写入\n");return 79;
         }
-        if (repairLocalUpload && (!VerifyAttachmentRepairs(beforeInventory,afterInventory,repairs) || ![beforeAlarms isEqual:afterAlarms])) {
+        if (futureRepair) {
+            NSDictionary *source=sources[0]; NSUInteger exact=0;
+            for (NSDictionary *item in afterInventory)
+                if ([item[@"sha256"] isEqual:source[@"sha256"]] && [item[@"file_name"] isEqual:source[@"file_name"]]) exact++;
+            if (exact!=1) { fprintf(stderr,"重传后附件名称或内容不符，仅可重新检查\n");return 79; }
+        }
+        if (repairLocalUpload && (!VerifyAttachmentRepairs(beforeInventory,afterInventory,repairs) || !SameAlarms(beforeAlarms,afterAlarms))) {
             fprintf(stderr,"替换后附件或原提醒完整性未通过回读，禁止自动重复修复\n");return 79;
         }
         if (wantedAlarm && wantedAlarm != (id)[NSNull null] && !ContainsAlarm(afterAlarms,wantedAlarm)) {
@@ -435,6 +523,7 @@ static int CourtReviewSync(const char *fileArgument, BOOL inspectOnly, BOOL repa
         NSMutableDictionary *result=[@{@"uid":plan[@"uid"],@"event_key":plan[@"event_key"] ?: @"",@"attachments":verified,
                                 @"alarms":afterAlarms,@"extras_verified":@YES,@"metadata_preserved":@YES,
                                 @"attachment_inventory":afterInventory,@"calendar_item_identifier":saved.calendarItemIdentifier ?: @""} mutableCopy];
+        if (!inspectOnly && !repairLocalUpload) result[@"new_workflow_attachments"]=NewWorkflowAttachments(added,beforeInventory,afterInventory);
         AddAttachmentSyncStatus(result,syncScope,afterInventory);
         if (repairLocalUpload) {
             result[@"repair_saved"]=@YES;result[@"repair_before_inventory"]=beforeInventory;
@@ -446,7 +535,52 @@ static int CourtReviewSync(const char *fileArgument, BOOL inspectOnly, BOOL repa
     }
 }
 
+// Installation probe: no event write, no logging of titles, notes or remote URLs.
+static BOOL HasSingleUploadedPDF(NSArray *inventory, NSString *sha) {
+    NSUInteger matches=0; BOOL uploaded=NO;
+    for (NSDictionary *item in inventory) if ([item[@"sha256"] isEqual:sha]) {
+        matches++; uploaded=[item[@"remote_available"] isEqual:@YES] && [item[@"attachment_uuid"] length]>0;
+    }
+    return matches==1 && uploaded;
+}
+
+static int VerifyInstallation(const char *packetPath) {
+    @autoreleasepool {
+        NSData *input=[NSData dataWithContentsOfFile:[NSString stringWithUTF8String:packetPath]];
+        NSDictionary *plan=input ? [NSJSONSerialization JSONObjectWithData:input options:0 error:nil] : nil;
+        if (![plan isKindOfClass:NSDictionary.class]) return 64;
+        NSString *uid=plan[@"uid"], *name=plan[@"calendar"], *path=plan[@"source_path"];
+        if (![uid isKindOfClass:NSString.class] || !uid.length || ![name isKindOfClass:NSString.class] || !name.length
+            || ![path isKindOfClass:NSString.class] || ![path.pathExtension.lowercaseString isEqual:@"pdf"]) return 64;
+        NSData *source=[NSData dataWithContentsOfFile:path];
+        if (source.length<5 || memcmp(source.bytes,"%PDF-",5)!=0) return 66;
+        EKEventStore *store=[[EKEventStore alloc] init]; NSError *error=nil;
+        if (!EnsureCalendarAccess(store,&error)) { fprintf(stderr,"请在系统设置中确认日历完全访问。\n"); return 77; }
+        NSMutableArray *calendars=[NSMutableArray array];
+        for (EKCalendar *cal in [store calendarsForEntityType:EKEntityTypeEvent])
+            if ([cal.title isEqual:name] && [AttachmentSyncScope(cal) isEqual:@"icloud"]) [calendars addObject:cal];
+        if (calendars.count!=1) { fprintf(stderr,"未唯一找到指定名称的 iCloud 日历。\n"); return 69; }
+        EKCalendar *calendar=calendars[0];
+        NSMutableArray *candidates=[[store calendarItemsWithExternalIdentifier:uid] mutableCopy] ?: [NSMutableArray array];
+        EKCalendarItem *local=[store calendarItemWithIdentifier:uid]; if (local) [candidates addObject:local];
+        NSMutableDictionary *matches=[NSMutableDictionary dictionary];
+        for (EKCalendarItem *item in candidates) if ([item isKindOfClass:EKEvent.class]
+            && [item.calendar.calendarIdentifier isEqual:calendar.calendarIdentifier] && item.calendarItemIdentifier.length
+            && ([item.calendarItemIdentifier isEqual:uid] || [item.calendarItemExternalIdentifier isEqual:uid]))
+            matches[item.calendarItemIdentifier]=item;
+        if (matches.count!=1) { fprintf(stderr,"未在该日历唯一找到指定 UID。\n"); return 70; }
+        NSString *sha=SHA256Data(source);
+        if (!HasSingleUploadedPDF(AttachmentInventory(matches.allValues[0]),sha)) {
+            fprintf(stderr,"请在日历中确认该 PDF 已下载、原件内容一致且已完成 iCloud 同步。\n"); return 75;
+        }
+        NSDictionary *result=@{@"uid":uid,@"source_sha256":sha,@"native_readback":@YES,@"remote_url_registered":@YES};
+        NSData *data=[NSJSONSerialization dataWithJSONObject:result options:0 error:nil];
+        printf("%s\n",[[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] UTF8String]);return 0;
+    }
+}
+
 int main(int argc, const char *argv[]) {
+    if (argc == 3 && strcmp(argv[1], "verify-install") == 0) return VerifyInstallation(argv[2]);
     if (argc == 3 && strcmp(argv[1], "review-sync") == 0) return CourtReviewSync(argv[2], NO, NO);
     if (argc == 3 && strcmp(argv[1], "review-inspect") == 0) return CourtReviewSync(argv[2], YES, NO);
     if (argc == 3 && strcmp(argv[1], "repair-local-upload") == 0) return CourtReviewSync(argv[2], NO, YES);

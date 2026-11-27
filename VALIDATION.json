@@ -1,29 +1,31 @@
 {
-  "version": "0.2.0-preview",
-  "validated_at": "2026-11-14T19:45:24.075091+08:00",
+  "version": "0.3.0-preview",
+  "validated_at": "2026-11-27T22:25:53+08:00",
   "scope": "public source preview; isolated tests only",
   "skill_schema": "passed for root and document-workflow skills",
   "relative_document_links": "passed",
   "python_tests": {
     "legacy_downloader": 21,
-    "document_workflow": 158,
-    "runtime_downloaders_and_ledger": 66,
-    "total_passed": 245,
+    "document_workflow": 216,
+    "runtime_downloaders_and_ledger": 82,
+    "total_passed": 319,
     "failed": 0
   },
   "node_tests": {
-    "suites_passed": 3,
-    "gpt_bridge_checks": 25,
+    "suites_passed": 4,
     "failed": 0
   },
   "native_attachment_component": {
     "compile": "passed",
     "synthetic_state_tests": "passed",
-    "real_event_store_used_in_tests": false
+    "real_event_store_used_in_tests": false,
+    "clean_build_and_signature_verified": true,
+    "repeat_build_reused_identical_executable": true,
+    "build_only_did_not_mark_ready": true
   },
   "privacy_review": {
     "status": "passed",
-    "reviewed_text_files": 130,
+    "reviewed_changed_texts": 59,
     "private_case_operations_removed": true,
     "runtime_data_or_credentials_included": false,
     "synthetic_test_data_only": true
@@ -39,5 +41,11 @@
     "cross-device reception for a new installation",
     "first scheduled website run on another installation",
     "long-running stability on other systems"
-  ]
+  ],
+  "test_environment": {
+    "os": "macOS",
+    "python": "3.12",
+    "node": "24",
+    "home_and_state": "temporary and isolated"
+  }
 }

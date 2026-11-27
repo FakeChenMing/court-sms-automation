@@ -18,7 +18,7 @@ def _union(values):
     return result
 
 
-def combine_receipt_events(events):
+def combine_receipt_events(events, sms=None):
     """Union reviewed members, retaining the earliest known receipt for each SHA.
 
     This does not validate a review. The worker and ledger must independently
@@ -37,6 +37,28 @@ def combine_receipt_events(events):
             merged = deepcopy(earliest)
             for field in ('due_dates', 'pending_deadlines', 'attachment_paths'):
                 merged[field] = _union(previous.get(field, []) + member.get(field, []))
+            # A current complete SMS review can retire an earlier incomplete-page
+            # notice; independent issues only retire when their action is now a
+            # source-checked, dated event. Keep the former wording for the audit.
+            current = next((m for m in (previous, member) if m.get('review_basis')=='sms_fulltext'), None)
+            if current is None:
+                current=next((m for m in (previous,member)
+                              if m.get('sms_verified_page_deadline') is True and m.get('review_basis')=='sms_receipt_page'
+                              and m.get('due_dates') and previous['id']==member['id']
+                              and timestamp(previous['binding']['received_at'])==timestamp(member['binding']['received_at'])), None)
+            if current:
+                dated = {d['subject'] for d in current.get('due_dates',[])}
+                current_issues = set(current.get('pending_deadlines',[]))
+                retired = set()
+                for m in (previous, member):
+                    for detail in m.get('pending_deadline_items',[]):
+                        if detail.get('action') in dated and detail['issue'] not in current_issues:
+                            retired.add(detail['issue'])
+                    if m.get('heading_record') and m.get('sha256')==current['sha256']:
+                        retired.update(x for x in m.get('pending_deadlines',[]) if x=='期限材料正文尚未完整核实，须核对具体期限及起算依据。')
+                merged['pending_deadlines']=[x for x in merged['pending_deadlines'] if x not in retired]
+                merged['resolved_deadline_notes']=_union(previous.get('resolved_deadline_notes',[])+member.get('resolved_deadline_notes',[])+sorted(retired))
+                merged['pending_deadline_items']=_union(x for m in (previous,member) for x in m.get('pending_deadline_items',[]) if x['issue'] not in retired)
             members[identity] = merged
     for (case, _sha), member in members.items():
         key = receipt_key(case, member['binding']['received_at'])
@@ -69,6 +91,13 @@ def combine_receipt_events(events):
                 raise ValueError('收到组同一到期事项存在日期冲突：' + due_key)
             dates[due_key] = due['date']
         event['pending_deadlines'] = _union(p for m in grouped for p in m.get('pending_deadlines', []))
+        sms_group = sms if sms is not None else any(e.get('sms_calendar_policy') for e in source_events)
+        if sms_group:
+            event['sms_calendar_policy'] = True
+            event['pending_deadlines'] = []
+            for m in grouped:
+                m['pending_deadlines'] = []
+                m.pop('pending_deadline_items',None)
         event['attachment_paths'] = _union([m['source_path'] for m in grouped] + [p for m in grouped for p in m.get('attachment_paths', [])])
         event['previous_receipt_keys'] = _union([e.get('event_key') for e in source_events if e.get('event_key') and e.get('event_key') != key] + [case + '|收到材料|' + m['sha256'] for m in grouped])
         result.append(event)
@@ -167,6 +196,9 @@ def add_receipt_nodes(result, documents):
                   'review_basis': 'complete_document_review', 'due_dates': dates,
                   'pending_deadlines': pending,
                   'attachment_paths': _union(byid[e[field]['source_doc']]['source_path'] for e in deadlines for field in ('date_reference','anchor_evidence') if isinstance(e.get(field),dict))}
+        if doc.get('sms_calendar_policy'):
+            member['review_basis'] = 'sms_fulltext'
+            member['deadline_related'] = bool(deadlines or pending or material.get('deadline_related'))
         events.append({'owner_doc': owner, 'case_number': case, 'category': '收到材料', 'subject': label,
                        'action_label': '收到' + label, 'title': case + '｜收到' + label,
                        'event_kind': 'receipt', 'basis_type': 'document_received',
@@ -177,5 +209,7 @@ def add_receipt_nodes(result, documents):
                        'due_dates': dates, 'pending_deadlines': pending,
                        'source_page': material['source_page'], 'source_quote': material['source_quote'],
                        'explanation': '已核对本件PDF与送达通知短信下载清单；收到记录不替代法律送达认定'})
+        if doc.get('sms_calendar_policy'):
+            events[-1]['sms_calendar_policy'] = True
     result['events'] = [e for e in events if event_kind(e) != 'receipt'] + combine_receipt_events([e for e in events if event_kind(e) == 'receipt'])
     return result

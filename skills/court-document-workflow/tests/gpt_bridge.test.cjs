@@ -3,7 +3,7 @@ const assert=require('node:assert/strict'),fs=require('fs'),path=require('path')
 const bridge=require('../scripts/gpt_bridge.cjs');
 const tool={name:'mcp_law__search_law',description:'synthetic read-only lookup',input_schema:{type:'object',properties:{q:{type:'string'}},required:['q']}};
 let checks=0;
-const requestModel=(request,options)=>bridge.requestModel(request,{versionRunner:()=>"codex-cli 0.167.0-alpha.4.1\n",...options});
+const requestModel=(request,options)=>bridge.requestModel(request,{versionRunner:()=>"codex-cli 0.171.0-alpha.13.2\n",...options});
 const complete=[{type:'thread.started',thread_id:'synthetic'},{type:'item.completed',item:{type:'error',message:'Code Mode is unavailable because code-mode host is disabled. Code mode will fail closed; enable features.code_mode_host.'}},{type:'turn.started'},{type:'item.completed',item:{type:'agent_message',text:'synthetic'}},{type:'turn.completed',usage:{input_tokens:20,output_tokens:8}}].map(JSON.stringify).join('\n');
 function fakeSpawn(envelope,{raw=complete,stderr='',code=0,hang=false}={}){
  return (binary,args,options)=>{

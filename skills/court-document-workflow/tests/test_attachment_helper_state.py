@@ -89,6 +89,36 @@ int main(int argc,const char **argv) { @autoreleasepool {
  NSArray *sources=@[@{@"source_path":attachment.localURL.path,@"sha256":sha}];NSString *failure=nil;
  NSArray *repairs=PrepareAttachmentRepairs((id)event,plan,sources,&failure);
  assert(repairs.count==1); // Only allocates a replacement; FakeEvent mutation methods abort.
+
+ NSMutableDictionary *autoPlan=[plan mutableCopy];autoPlan[@"repair_authorization_id"]=@"court-sms-future-upload-once-v1";
+ autoPlan[@"event_key"]=@"synthetic-event";autoPlan[@"notes"]=@"保留人工备注\n法院材料事项ID：synthetic-event";autoPlan[@"expected_alarms"]=@[];
+ assert(PrepareAttachmentRepairs((id)event,autoPlan,sources,&failure).count==1);
+ autoPlan[@"notes"]=@"法院材料事项ID：synthetic-event-other";
+ assert(PrepareAttachmentRepairs((id)event,autoPlan,sources,&failure)==nil);
+ autoPlan[@"notes"]=@"法院材料事项ID：synthetic-event";[autoPlan removeObjectForKey:@"expected_alarms"];
+ assert(PrepareAttachmentRepairs((id)event,autoPlan,sources,&failure)==nil);
+ autoPlan[@"expected_alarms"]=@[];autoPlan[@"repair_attachments"]=@[request,request];
+ assert(PrepareAttachmentRepairs((id)event,autoPlan,sources,&failure)==nil);
+ autoPlan[@"repair_attachments"]=@[request];assert(!ValidFutureRepair(autoPlan,@[sources[0],sources[0]],before));
+ NSMutableDictionary *renamed=[before[0] mutableCopy];renamed[@"file_name"]=@"edited.pdf";
+ assert(!ValidFutureRepair(autoPlan,sources,@[renamed]));
+ assert(!ValidFutureRepair(autoPlan,sources,@[before[0],before[0]]));
+ NSMutableDictionary *registered=[before[0] mutableCopy];registered[@"remote_available"]=@YES;
+ assert(HasSingleUploadedPDF(@[registered],sha));assert(!HasSingleUploadedPDF(before,sha));
+ assert(!HasSingleUploadedPDF(@[registered,registered],sha));assert(!HasSingleUploadedPDF(@[registered],@"other-source"));
+ assert(SameAlarms(@[@1,@2,@2],@[@2,@1,@2]));assert(!SameAlarms(@[@1,@2,@2],@[@1,@2,@1]));
+ assert(!SameAlarms(@[],nil));
+ NSDictionary *claim=@{@"attachment":attachment,@"source":readSource};
+ NSArray *ownership=NewWorkflowAttachments(@[claim],@[],before);
+ assert(ownership.count==1 && [ownership[0][@"attachment_uuid"] isEqual:attachment.UUID]);
+ assert(NewWorkflowAttachments(@[claim],before,before).count==0);
+ assert(NewWorkflowAttachments(@[],@[],before).count==0);
+ assert(NewWorkflowAttachments(@[claim],@[],@[before[0],before[0]]).count==0);
+ assert(NewWorkflowAttachments(@[claim],@[],@[renamed]).count==0);
+ NSMutableDictionary *manual=[before[0] mutableCopy];manual[@"attachment_uuid"]=@"manual";
+ assert(NewWorkflowAttachments(@[claim],@[manual],before).count==0);
+ manual[@"sha256"]=@"another-content";assert(NewWorkflowAttachments(@[claim],@[manual],before).count==0);
+
  plan[@"operator_confirmed_local_repair"]=@NO;assert(PrepareAttachmentRepairs((id)event,plan,sources,&failure)==nil);
  plan[@"operator_confirmed_local_repair"]=@YES;
  NSArray *after=@[@{@"attachment_uuid":@"after",@"sha256":sha,@"file_name":@"source.pdf",@"remote_available":@NO}];

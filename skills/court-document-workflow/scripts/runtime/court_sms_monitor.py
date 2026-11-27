@@ -21,11 +21,15 @@ from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
 
+# The enhanced policy modules live one directory above this monitor.
+sys.path.insert(1, str(Path(__file__).resolve().parent.parent))
 HOME = Path.home()
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 from court_schedule_notices import named_candidate, parse_notice, run_guarded_ocr
 from court_document_review import enqueue_documents
+import sms_model_guard
+import sms_notice_calendar
 
 VENDOR_DIR = SCRIPT_DIR / "vendor"
 if VENDOR_DIR.is_dir():
@@ -47,8 +51,8 @@ ATTACHMENT_HELPER_PATH = (
     / "Contents/MacOS/court_event_attachment"
 )
 PYTHON_BIN = Path(sys.executable)
-MINERU_BIN = Path(os.environ.get("COURT_MINERU_BIN", str(HOME / ".local/bin/mineru-local")))
 CALENDAR_NAME = os.environ.get("COURT_CALENDAR_NAME", "法院工作日历")
+MINERU_BIN = Path(os.environ.get("COURT_MINERU_BIN", str(HOME / ".local/bin/mineru-local")))
 OCR_CACHE_VERSION = "mineru-pipeline-v1"
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) CourtSMSMonitor/1.0"
 
@@ -563,6 +567,18 @@ def message_received_at(raw_date: int | float | None) -> datetime:
     return (datetime(2001, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=seconds)).astimezone().replace(tzinfo=None)
 
 
+def original_message_received_at(raw_date):
+    # Provenance for model admission only; never substitute the current scan time.
+    if type(raw_date) not in (int, float) or raw_date <= 0:return None
+    try:
+        seconds = float(raw_date)
+        if seconds > 10_000_000_000:seconds /= 1_000_000_000
+        value = datetime(2001, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=seconds)
+        if value > datetime.now(timezone.utc) + timedelta(minutes=5):return None
+        return value.isoformat()
+    except (OverflowError, ValueError):return None
+
+
 def weekly_folder(received_at: datetime) -> Path:
     monday = (received_at - timedelta(days=received_at.weekday())).date()
     sunday = monday + timedelta(days=6)
@@ -977,8 +993,8 @@ def parse_mineru_markdown(markdown: str) -> dict:
 
 def extract_mineru_fields(path: Path, include_text: bool = False) -> dict:
     # Compatibility entry for older notice parsers.
+    from local_ocr import read
     try:
-        from quark_ocr import read
         text = "\n".join(page["text"] for page in read(path))
     except Exception:
         LOGGER.exception("排期材料读取失败 path=%s",path)
@@ -1434,7 +1450,7 @@ def process_message(message: dict, state: dict) -> None:
             "cause": extract_case_cause(text, case_number),
             "materials": [],
             "download_result": "失败（短信中未发现可处理链接）",
-            "calendar_result": "未添加（未取得可用于创建日程的传票）",
+            "calendar_result": "附件未取得；短信正文的独立日程及回读见正文事项台账",
             "case_folder": "",
         })
 
@@ -1469,7 +1485,7 @@ def process_message(message: dict, state: dict) -> None:
                 "cause": cause,
                 "materials": materials,
                 "download_result": download_result,
-                "calendar_result": "未添加（下载流程未完整完成，未进入日程添加步骤）",
+                "calendar_result": "附件未取得；短信正文的独立日程及回读见正文事项台账",
                 "case_folder": delivery_outcome.get("case_folder", ""),
             })
             continue
@@ -1479,7 +1495,7 @@ def process_message(message: dict, state: dict) -> None:
                 "cause": extract_case_cause(text, case_number),
                 "materials": [],
                 "download_result": "失败（链接需要网页交互、验证码或暂不支持后台直连）",
-                "calendar_result": "未添加（尚未取得可用于创建日程的传票）",
+                "calendar_result": "附件未取得；短信正文的独立日程及回读见正文事项台账",
                 "case_folder": "",
             })
             continue
@@ -1490,7 +1506,8 @@ def process_message(message: dict, state: dict) -> None:
         # All materials, including text PDFs and non-summons, require skill-based OCR
         # and case-aware review. Download completion is never calendar completion.
         review_ids = enqueue_documents(effective_case_number, available_files,
-                                       received_at.isoformat(), message["rowid"])
+                                       received_at.isoformat(), message["rowid"], received_time_source="messages_db.date",
+                                       original_received_at=original_message_received_at(message.get("date")))
         calendar_result = f"待处理（{len(review_ids)}份文件已进入全量OCR及期限审查队列；尚未完成日历登记）"
 
         if any(not item.get("status", "").startswith("成功") for item in delivery_outcome.get("materials", [])) or not available_files:
@@ -1539,19 +1556,62 @@ def process_message(message: dict, state: dict) -> None:
         raise RuntimeError("下载未完整完成，保留短信任务重试")
 
 
-def main() -> int:
+def reconcile_sms_notices(state, **options):
+    result = sms_notice_calendar.reconcile(
+        STATE_DIR, state["message_jobs"], CHAT_DB, decode_message_text,
+        lambda text: is_court_message(text, extract_urls(text)), normalize_case_number,
+        lambda text: any(parse_zxfw_params(url) for url in select_delivery_urls(extract_urls(text))),
+        **options,
+    )
+    for rowid, reason in result["errors"]:
+        LOGGER.error("法院短信正文事项未完成 rowid=%s reason=%s", rowid, reason)
+    return result
+
+
+def run_scheduled_sms_notices(state):
+    # The scan cursor and message jobs are already durable. If the standalone
+    # queue is damaged or Calendar is unavailable, keep downloading PDFs.
+    try:
+        reconcile_sms_notices(state)
+        snapshot = sms_notice_calendar.health(STATE_DIR)
+    except Exception as exc:
+        reason = type(exc).__name__ + ": " + str(exc)[:240]
+        LOGGER.error("法院短信正文队列异常，文书下载继续 reason=%s", reason)
+        snapshot = sms_notice_calendar.health(STATE_DIR, reason)
+    try:
+        sms_model_guard.atomic(STATE_DIR / "sms_notice_health.json", snapshot)
+    except OSError as exc:
+        LOGGER.error("法院短信正文健康报告未写入 type=%s", type(exc).__name__)
+
+
+def main(notice_mode=None, rowids=None) -> int:
     ROOT.mkdir(parents=True, exist_ok=True)
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     with LOCK_PATH.open("a+") as lock_handle:
         try:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return 0
+            return 75 if notice_mode else 0
+        if not notice_mode:
+            sms_model_guard.record_loaded(STATE_DIR,"monitor","sms-doc-and-notice-20261127-v2")
         try:
             state = load_state()
         except Exception as exc:
             LOGGER.error("状态不可用，已安全停止 type=%s", type(exc).__name__)
             return 3
+        if notice_mode:
+            # Exact original Messages dates, same admission cutoff; no download,
+            # no cursor advancement, and no touching Reminders or PDF queues.
+            result = reconcile_sms_notices(state, preview=notice_mode=="preview",
+                                          verify=notice_mode=="verify", only=rowids, force=True)
+            print(json.dumps({"mode": notice_mode, "source_count":result["sources"],
+                              "events":[{k:p[k] for k in ("source_rowid","case_number","kind","date","event_key","source_sha256")}
+                                        for p in result["plans"]],
+                              "readback":[{"rowid":k,"status":v.get("status"),"receipts":v.get("receipts",{}),
+                                           "source_issue":v.get("source_issue","")}
+                                          for k,v in result.get("items",{}).items() if v.get("plans") or v.get("source_issue")],
+                              "errors":result["errors"]}, ensure_ascii=False))
+            return 1 if result["errors"] else 0
         try:
             messages = fetch_new_messages(state["last_rowid"])
         except Exception:
@@ -1566,9 +1626,14 @@ def main() -> int:
             state["last_rowid"] = message["rowid"]
         state["last_scan_at"] = datetime.now().isoformat(timespec="seconds")
         save_state(state)
+        # The source queue is durable even if downloading a PDF subsequently fails or hangs.
+        run_scheduled_sms_notices(state)
         attempted = 0
         for key in sorted(jobs, key=int, reverse=True):
             job = jobs[key]
+            # Do not replay pre-activation jobs, including failures and historical sync.
+            if not sms_model_guard.message_after_cutoff(STATE_DIR,job.get("message",{}).get("date")):
+                continue
             if job["status"] not in ("pending", "retry") or job.get("next_retry_at", "") > datetime.now().isoformat(timespec="seconds"):
                 continue
             if attempted >= 10:
@@ -1585,6 +1650,9 @@ def main() -> int:
                 job["next_retry_at"] = (datetime.now() + timedelta(minutes=min(60, 2 ** job["attempts"]))).isoformat(timespec="seconds")
                 LOGGER.error("短信任务保留 rowid=%s status=%s type=%s", key, job["status"], type(exc).__name__)
             save_state(state)
+        # Generic delivery texts with a first-time download failure now qualify
+        # as actually received notifications regardless of the PDF retry queue.
+        run_scheduled_sms_notices(state)
         retry_pending_reports(state)
         save_state(state)
         retry_pending_summons(state)
@@ -1594,4 +1662,13 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    import argparse
+    parser=argparse.ArgumentParser()
+    group=parser.add_mutually_exclusive_group()
+    for mode in ("preview","apply","verify"):
+        group.add_argument("--sms-notices-"+mode, dest="notice_mode", action="store_const", const=mode)
+    parser.add_argument("--rowid", dest="rowids", action="append", type=int)
+    args=parser.parse_args()
+    if args.rowids and not args.notice_mode:
+        parser.error("--rowid requires a notice mode")
+    raise SystemExit(main(args.notice_mode, args.rowids))

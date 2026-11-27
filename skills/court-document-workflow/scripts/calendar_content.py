@@ -157,7 +157,9 @@ def concise_notes(event, parties, owner, documents, old_notes=''):
     if kind == 'receipt':
         for due in event.get('due_dates', []):
             lines.append('到期日期：' + due['date'] + '（' + due['subject'] + '）')
-        if event.get('pending_deadlines') or not event.get('due_dates'):
+        members = event.get('receipt_documents', [])
+        receipt_only = bool(members) and all(m.get('deadline_related') is False for m in members)
+        if not event.get('sms_calendar_policy') and (event.get('pending_deadlines') or (not event.get('due_dates') and not receipt_only)):
             # The full legal/source audit stays in the pending list. Truncating
             # that text here exposes tool ids and can cut a sentence in half.
             lines.append('到期日期：待核（核实起算日期及具体期限后补录）')
@@ -166,6 +168,12 @@ def concise_notes(event, parties, owner, documents, old_notes=''):
         lines.append('提醒：提前7日')
     # This field is deliberately separate from the internal legal explanation.
     summary = (event.get('action_summary') or '').strip()
+    if event.get('sms_calendar_policy'):
+        from sms_calendar_plan import scheduling_summary
+        if kind=='receipt' and not event.get('due_dates') and any(m.get('deadline_related') for m in members):
+            summary = ''
+        else:
+            summary = scheduling_summary(summary,receipt=kind=='receipt')
     if summary:
         if len(summary) > 160 or '\n' in summary:
             raise ValueError('办理要点须为160字以内的一段')
@@ -174,6 +182,19 @@ def concise_notes(event, parties, owner, documents, old_notes=''):
     if members:
         lines.append('收到材料：' + '；'.join(dict.fromkeys(m['material_type'] for m in members)))
         lines.append('依据：' + '；'.join(dict.fromkeys(Path(m['source_path']).name + f' 第{m["source_page"]}页' for m in members)) + '（见附件）')
+        if any('deadline_related' in member for member in members):
+            batches = {}
+            for member in members:
+                stamp = member['binding']['received_at'].split('T', 1)[-1][:8]
+                batches.setdefault((stamp, member['binding']['source_rowid']), []).append(member['material_type'])
+            for item in event.get('sms_delivery_attachments',[]):
+                stamp=item['received_at'].split('T',1)[-1][:8]
+                key=(stamp,item['rowid'])
+                if item['path'] not in {m['source_path'] for m in members}:
+                    batches.setdefault(key,[]).append(item['name'])
+            lines.extend(f'送达批次 {stamp}：' + '、'.join(dict.fromkeys(labels))
+                         for (stamp, _), labels in sorted(batches.items()))
+            if event.get('sms_batch_attachment_issues'):lines.append('随附材料尚有待核项，见待核清单。')
     else:
         source = Path(documents[owner]['source_path']).name
         lines.append(f'依据：{source} 第{event["source_page"]}页（见附件）')
@@ -193,9 +214,9 @@ def concise_notes(event, parties, owner, documents, old_notes=''):
             sources.append(label)
     if sources:
         lines.append('主体依据：' + '；'.join(sources))
-    if not event.get('all_day'):
+    if not event.get('all_day') and event.get('end_basis')!='document_explicit':
         lines.append('结束时间为日历预留。')
-    if event.get('uncertainty'):
+    if event.get('uncertainty') and not event.get('sms_calendar_policy'):
         # Detailed uncertainties remain in the ledger; do not bury the appointment.
         lines.append('另有待核事项，见待核清单。')
     lines.append('法院材料事项ID：' + event['event_key'])

@@ -36,7 +36,7 @@ apply 串行调用 Calendar 桥并持久保存回执，不绕过控制器并行�
 
 控制器事件含 event_key、case_number、event_kind（receipt/deadline/appointment）、category、action_label、title、start/end（含正确时区）、all_day、location、notes、source_quote、source_page、basis_type、parties_status、attachment_paths。主体确认需 parties 和 party_sources；计算到期另需真实起算证据、算式、法源、节假日及交叉核对。
 
-receipt 需 received_date、received_evidence、receipt_documents，稳定键为“完整案号|收到材料|YYYY-MM-DD”；deadline 需 received_date、due_date、paired_receipt_key 及 alarm_minutes:-10080。两个节点备注写收到/到期，未知到期写待核；两节点均真实附相关 PDF 及跨文书依据。收到节点不另加期限提醒，保留默认及人工提醒。
+receipt 需 received_date、received_evidence、receipt_documents，稳定键为“完整案号|收到材料|YYYY-MM-DD”；deadline 需 received_date、due_date、paired_receipt_key 及 alarm_minutes:-10080。两个节点备注写已核实的收到日、到期日。短信文书的届满日不详时只建收件，备注省略截止日期和待核提示。有关节点附真实相关 PDF 及跨文书依据。收到节点不另加期限提醒，保留默认及人工提醒。
 
 收到组独立使用 record_receipt_group_review(group_key, decision) 和 apply_receipt_group_calendar(group_key, fast_lookup=False)。组决定为 calendar_policy_version:4、receipt_only:true、单条 receipt，all_pages_reviewed 不得为 true。receipt_groups 与成员全文状态分别保存，旧单文书 receipt 接口仅兼容既有记录，不作为新组入口。
 

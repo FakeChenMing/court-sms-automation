@@ -15,11 +15,31 @@ STATIC_NAME = re.compile(r'权利义务|风险|举证通知|受理|应诉|交纳
 DATE_TIME = re.compile(
  r'(20\d{2})年(\d{1,2})月(\d{1,2})日(?:[（(](?:星期|周)[一二三四五六日天][）)])?'
  r'(上午|下午|中午|晚上|凌晨)?(\d{1,2})(?:[:：](\d{2})|[时点](?:(\d{1,2})分?|整)?)')
+VENUE_LABEL = r'(?:鉴定地点|勘验地点|听证地点|开庭地点|调查地点|集合地点|活动地点|地点|应到处所|应到场所)'
+FIELD_START = r'(?:^|(?<=[，,。.;；！？!?|：:分时点整\d\n]))'
+FIELD_END = r'时间[:：]|联系人|联系电话|注意事项|请各|请于|[。.；;！？!?\n]|$'
+NUMBER = r'[0-9一二三四五六七八九十百〇零两]{1,6}'
+COURT_NAME = r'[\u3400-\u9fff]{1,32}人民(?:法院|法庭)'
+COURT_ROOM = (rf'(?:(?:本院|{COURT_NAME})?(?:(?:第?{NUMBER}|[东西南北])(?:号楼|楼|层|区))?'
+              rf'第?{NUMBER}号?(?:审判法庭|审判庭|法庭)|[\u3400-\u9fff]{{1,24}}人民法庭|互联网法庭|在线法庭)')
+COURT_ACTION = re.compile(rf'[，,]?(?:到达|前往|在|到|至)({COURT_ROOM})(?:参加|进行|开展)?(?:{ACTIVITY}|审理)')
+LABELLED_VENUE = re.compile(rf'{FIELD_START}{VENUE_LABEL}[:：]([^。.；;！？!?\n]{{2,160}}?)(?={FIELD_END})')
+# A missing colon or a wrapped label still requires an identifiable courtroom.
+COURTROOM_FIELD = re.compile(
+    rf'{FIELD_START}{VENUE_LABEL}[为：:]?\n*({COURT_ROOM})(?=[，,|]|{FIELD_END})')
+NARRATIVE_VENUE = re.compile(r'(?:在|进入|前往|到达|至)([^请，,。.；;！？!?：:\n]{2,160}?)(?:[，,]|开展|进行|参加)')
+UNCLEAR_VENUE = re.compile(r'待定|另行|另通知|详见|届时|(?:指定|有关|相关|合适)的?(?:地点|场所|(?:人民)?法庭)|'
+                          r'(?:法庭|审判庭)[或、]|'
+                          r'^(?:本院|法院)?(?:法庭|审判庭|会议室|现场|指定法庭)$')
 
-def plain_text(text):
+def plain_text(text, keep_lines=False):
     text = re.sub(r'</t[dh]>\s*<t[dh][^>]*>', '：', text)
     text = re.sub(r'<[^>]+>', '', text)
-    text = re.sub(r'\s+', '', html.unescape(text)).replace('**','').replace('#','')
+    text = html.unescape(text).replace('**','').replace('#','')
+    if keep_lines:
+        text = '\n'.join(re.sub(r'\s+', '', line) for line in text.splitlines())
+    else:
+        text = re.sub(r'\s+', '', text)
     return re.sub(r'(20\d{2})[-/.](\d{1,2})[-/.](\d{1,2})(?!\d)', r'\1年\2月\3日', text)
 
 def named_candidate(path):
@@ -28,6 +48,7 @@ def named_candidate(path):
 
 def parse_notice(text, path, case_number, now=None):
     now = now or datetime.now()
+    source = text
     text = plain_text(text)
     relevant = named_candidate(path)
     # Content-based detection also covers neutral filenames containing a real notice.
@@ -70,17 +91,18 @@ def parse_notice(text, path, case_number, now=None):
         return {'status':'manual','reason':'案号未核实，不能自动归属案件'}
     # Extract a labelled venue, or the venue in the same scheduled-action sentence.
     venues=[]
-    for match in re.finditer(r'(?:鉴定地点|勘验地点|听证地点|开庭地点|调查地点|集合地点|活动地点|地点|应到处所|应到场所)[:：]([^。；\n]{2,160}?)(?=时间[:：]|联系人|联系电话|注意事项|请各|请于|。|；|$)',text):
-        venues.append(match.group(1).strip('，,|：:'))
+    fields = plain_text(source, keep_lines=True)
+    for pattern in (LABELLED_VENUE, COURTROOM_FIELD):
+        venues.extend(match.group(1).strip('，,|：:') for match in pattern.finditer(fields))
     for match in slots:
         tail=text[match.end():match.end()+250]
-        venue=re.match(r'(?:在|进入|前往|到达|至)(.{2,160}?)(?:，|,|开展|进行|参加)',tail)
+        venue=COURT_ACTION.match(tail) or NARRATIVE_VENUE.match(tail)
         if venue:venues.append(venue.group(1).strip('，,|：:'))
     venues=set(venues)
     if len(venues)!=1:
         return {'status':'manual','reason':'地点缺失或存在多个地点，需人工核对'}
     venue=next(iter(venues))
-    if any(x in venue for x in ('待定','另行','另通知','详见','届时')):
+    if UNCLEAR_VENUE.search(venue):
         return {'status':'manual','reason':'地点尚未明确'}
     end=start+timedelta(hours=1)
     evidence='；'.join(text[max(0,x.start()-15):x.end()+160] for x in slots)
@@ -90,7 +112,9 @@ def parse_notice(text, path, case_number, now=None):
       'cause':'','start_timestamp':str(start.timestamp()),'end_timestamp':str(end.timestamp())}}
 
 def memory_fraction():
-    total=int(subprocess.check_output(['/usr/sbin/sysctl','-n','hw.memsize'],text=True))
+    total=os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')
+    if total <= 0:
+        raise RuntimeError('无法判断本机物理内存，保留待重试')
     stats=subprocess.check_output(['/usr/bin/vm_stat'],text=True)
     size=int(re.search(r'page size of (\d+) bytes',stats).group(1))
     values={k:int(v) for k,v in re.findall(r'^([^:]+):\s+(\d+)\.',stats,re.M)}

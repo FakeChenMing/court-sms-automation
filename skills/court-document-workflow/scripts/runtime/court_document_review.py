@@ -2,9 +2,15 @@
 from __future__ import annotations
 from pathlib import Path
 from contextlib import contextmanager,closing
+from contextvars import ContextVar
 from datetime import datetime,date,timedelta,timezone
 import json,hashlib,re,fcntl,os,shutil,argparse
-import sqlite3
+import sqlite3,sys
+# This ledger also runs directly from the monitor directory. Shared SMS rules
+# live in the installed workflow alongside their policy and holiday references.
+_workflow_scripts = Path(__file__).resolve().parent.parent
+if _workflow_scripts.is_dir() and str(_workflow_scripts) not in sys.path:
+    sys.path.append(str(_workflow_scripts))
 STATE_DIR=Path(os.environ.get('COURT_STATE_DIR',str(Path.home()/'Library/Application Support/CourtSMSMonitor')))
 ROOT=Path(os.environ.get('COURT_DOWNLOAD_ROOT',str(Path.home()/'Desktop/法院材料汇总')))
 LEDGER=STATE_DIR/'document_review.json'
@@ -14,13 +20,29 @@ CHINA_TZ=timezone(timedelta(hours=8))
 CALENDAR_DB=Path.home()/'Library/Group Containers/group.com.apple.calendar/Calendar.sqlitedb'
 CALENDAR_NAME=os.environ.get('COURT_CALENDAR_NAME','法院工作日历')
 
-def run_attachment_helper(mode,plan_path,timeout=180):
+def run_attachment_helper(mode,plan_path,timeout=180,*,force_native=False,use_future=False):
     """Launch the signed app normally; open's exit status is not a helper receipt."""
     import subprocess,tempfile
-    assert mode in ('review-inspect','review-sync'), '不支持的附件调用模式'
+    assert mode in ('review-inspect','review-sync','repair-local-upload'), '不支持的附件调用模式'
     plan_path=Path(plan_path).resolve();plan=json.loads(plan_path.read_text())
-    app=ATTACHMENT_HELPER.parents[2]
-    assert app.suffix=='.app' and app.is_dir() and ATTACHMENT_HELPER.is_file(), '附件应用不可用'
+    # First prove the exact existing event and cached bytes. A successful read
+    # needs no native app launch or attachment write, even in recovery mode.
+    if not force_native and mode!='repair-local-upload':
+        try:
+            from attachment_cache import inspect_cache
+            value=inspect_cache(plan)
+            verify_extras_receipt(plan,value)
+            return subprocess.CompletedProcess(['calendar-cache-inspect'],0,json.dumps(value,ensure_ascii=False),'')
+        except (ImportError,AssertionError,KeyError,IndexError,TypeError,ValueError,OSError,sqlite3.Error):
+            pass # Incomplete cache/schema falls back to the established helper.
+    from attachment_upload_recovery import BUNDLE_ID,ready_helper
+    binary=ready_helper(STATE_DIR,ATTACHMENT_HELPER) if use_future or not ATTACHMENT_HELPER.is_file() else ATTACHMENT_HELPER
+    if use_future and binary is None and mode=='review-sync':
+        binary=ATTACHMENT_HELPER;use_future=False
+    if binary is None or (mode=='repair-local-upload' and not use_future):
+        raise RuntimeError('新附件程序尚未通过日历授权和只读核验')
+    app=binary.parents[2]
+    assert app.suffix=='.app' and app.is_dir() and binary.is_file(), '附件应用不可用'
     def diagnostic(reason,code=None,output='',open_code=None,helper_error=False):
         stamp=datetime.now().isoformat()
         value={'checked_at':stamp,'mode':mode,'uid':plan.get('uid'),'event_key':plan.get('event_key'),
@@ -56,10 +78,15 @@ def run_attachment_helper(mode,plan_path,timeout=180):
             value=json.loads(output)
             assert isinstance(value,dict) and value.get('uid')==plan.get('uid') and value.get('event_key','')==plan.get('event_key',''), '附件应用回执对象不符'
             verify_extras_receipt(plan,value)
+            if mode=='repair-local-upload':
+                assert value.get('repair_saved') is True and value.get('metadata_preserved') is True, '缺少原位修复回执'
         except (ValueError,TypeError,KeyError,AssertionError):
             result=subprocess.CompletedProcess(command,76,'','附件应用未返回完整、匹配且通过核验的JSON回执')
             result.transport_diagnostic_path=diagnostic('wait_race_invalid_receipt' if wait_race else 'invalid_receipt',76,output,launched.returncode)
             return result
+        if use_future and mode=='review-sync':
+            value['workflow_attachment_writer']=BUNDLE_ID
+            output=json.dumps(value,ensure_ascii=False)
         if wait_race:
             warning='launchservices_wait_process_race'
             path=diagnostic(warning,0,output,launched.returncode)
@@ -80,8 +107,24 @@ def atomic(path,data):
     with tmp.open('w') as f:json.dump(data,f,ensure_ascii=False,indent=2);f.flush();os.fsync(f.fileno())
     os.replace(tmp,path)
 
+_active_plan = ContextVar('calendar_plan', default=None)
+
+@contextmanager
+def calendar_plan_transaction():
+    """Publish document decisions and all their group plans in a single ledger replace."""
+    with transaction() as data:
+        token = _active_plan.set(data)
+        try:
+            yield
+        finally:
+            _active_plan.reset(token)
+
 @contextmanager
 def transaction():
+    staged = _active_plan.get()
+    if staged is not None:
+        yield staged
+        return
     STATE_DIR.mkdir(parents=True,exist_ok=True)
     with (STATE_DIR/'document_review.lock').open('a+') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
@@ -101,7 +144,7 @@ def wake_independent_worker():
     except (OSError,subprocess.TimeoutExpired):
         pass # Persistent queue + launchd StartInterval recover a missed wake.
 
-def enqueue_documents(case_number,files,received_at,source_rowid=None):
+def enqueue_documents(case_number,files,received_at,source_rowid=None,received_time_source=None,original_received_at=None):
     if received_at and received_at[:10]<'2026-01-01':raise ValueError('不处理2026年前收到的短信')
     case=canonical_case(case_number);ids=[]
     with transaction() as ledger:
@@ -113,7 +156,12 @@ def enqueue_documents(case_number,files,received_at,source_rowid=None):
                 'ocr_status':'pending','review_status':'pending','created_at':datetime.now().isoformat(), 'events':[]})
             if str(path) not in item['paths']:item['paths'].append(str(path))
             delivery={'received_at':received_at,'source_rowid':source_rowid}
-            added_delivery=delivery not in item['deliveries']
+            if received_time_source=='messages_db.date':
+                delivery['received_time_source']=received_time_source
+                delivery['original_received_at']=original_received_at
+                item['workflow_origin']='court_sms'
+            # Verification fields are mutable; compare the immutable delivery identity.
+            added_delivery=not any((d.get('received_at'),d.get('source_rowid'))==(received_at,source_rowid) for d in item['deliveries'])
             if added_delivery:item['deliveries'].append(delivery)
             ids.append(key)
             if (new or added_delivery) and case:
@@ -264,7 +312,11 @@ def record_review(docid,decision):
     with transaction() as data:
         doc=data['documents'][docid]
         assert doc['ocr_status'] in ('complete','partial'), 'OCR尚未执行'
-        if doc['ocr_status']=='partial':assert set(doc['ocr'].get('uncertain_pages',[]))<=set(decision.get('visual_reviewed_pages',[])), 'OCR不清晰页尚未逐页复核原图'
+        sms_only=bool(decision.get('sms_calendar_policy'))
+        if sms_only:
+            from sms_local_policy import verify_saved_evidence
+            verify_saved_evidence(doc,decision,STATE_DIR)
+        if doc['ocr_status']=='partial' and not sms_only:assert set(doc['ocr'].get('uncertain_pages',[]))<=set(decision.get('visual_reviewed_pages',[])), 'OCR不清晰页尚未逐页复核原图'
         assert Path(doc['ocr']['text_path']).is_file() and digest(doc['ocr']['text_path'])==doc['ocr']['text_sha256'], 'OCR成果已变化'
         assert any(Path(p).is_file() and digest(p)==doc['sha256'] for p in doc['paths']), '原件已变化'
         assert decision.get('source_sha256')==doc['sha256']
@@ -319,6 +371,10 @@ def validate_material_page_review(document,decision,event):
 
 def validate_receipt_member_review(member,document,data):
     basis=member.get('review_basis')
+    if basis == 'sms_receipt_page':
+        from sms_receipt_page import validate_member
+        validate_member(member, document, STATE_DIR)
+        return
     if basis=='material_page_review':
         evidence=member.get('material_page_review')
         result=validate_material_page_review(document,{'source_sha256':document['sha256'],'material_page_review':evidence},member)
@@ -335,11 +391,14 @@ def validate_receipt_member_review(member,document,data):
         assert any(same_source(e) or any(m.get('id')==member['id'] and same_source(m) for m in e.get('receipt_documents',[])) for e in candidates), '成员原收到审查来源不符'
         assert any(x.get('sha256')==document['sha256'] and x.get('content_verified') is True for x in rec.get('attachments',[])), '成员原收到附件未核验对应原件'
         return
-    assert basis=='complete_document_review', '群组成员缺少已核实材料类型依据'
+    assert basis in ('complete_document_review','sms_fulltext'), '群组成员缺少已核实材料类型依据'
     decision=document.get('decision',{})
+    if basis=='sms_fulltext':
+        from sms_local_policy import verify_saved_evidence
+        verify_saved_evidence(document,decision,STATE_DIR)
     assert decision.get('source_sha256')==document['sha256'] and decision.get('all_pages_reviewed') is True, '成员全文尚未核实'
     assert document.get('ocr_status') in ('complete','partial'), '成员OCR尚未完成审查'
-    if document['ocr_status']=='partial':assert set(document['ocr'].get('uncertain_pages',[]))<=set(decision.get('visual_reviewed_pages',[])), '成员不清晰页尚未实际复核'
+    if basis!='sms_fulltext' and document['ocr_status']=='partial':assert set(document['ocr'].get('uncertain_pages',[]))<=set(decision.get('visual_reviewed_pages',[])), '成员不清晰页尚未实际复核'
     inventory=decision.get('events',[])+decision.get('date_inventory',[])+decision.get('receipt_materials',[])
     assert any(same_source(x) for x in inventory), '成员全文审查缺少对应材料来源页原句'
 
@@ -356,6 +415,9 @@ def validate_receipt_decision(data,decision,document=None):
     assert '当事人' in event.get('notes','') or any(x in event.get('notes','') for x in ('原告','上诉人','申请执行人','申请人'))
     event['attachment_manifest']=calendar_event_requirements(event)
     members=validate_receipt_documents(event,data['documents'],data,require_review=True)
+    if 'sms_delivery_attachments' in event:
+        from sms_batch_attachments import validate_batch
+        validate_batch(event, data)
     primary=data['documents'][members[0]['id']]
     if document is not None:assert document['id'] in {m['id'] for m in members}, '收到群组未包含所属文书'
     validate_temporal_metadata(event,primary,data['documents'])
@@ -393,15 +455,69 @@ def record_receipt_group_review(group_key,decision):
             assert event.get('existing_uid')==previous['uid'], '已存在的群组须复用已核实主UID'
         group.update(case_number=event['case_number'],received_date=event['received_date'],receipt_decision=decision,receipt_review_status='ready',receipt_reviewed_at=datetime.now().isoformat())
 
-def record_receipts(docid,receipts,receipt_only=False,receipt_group=False):
+def record_page_deadline(docid,decision):
+    from sms_page_deadline import verify_decision
     with transaction() as data:
-        doc=data['receipt_groups' if receipt_group else 'documents'][docid];decision=doc['receipt_decision' if receipt_only else 'decision'];events=decision['events']
+        doc=data['documents'][docid]
+        verify_decision(decision,doc,STATE_DIR)
+        slot=data.setdefault('sms_page_deadlines',{}).setdefault(docid,{})
+        for event in decision['events']:
+            validate_temporal_metadata(event,doc,data['documents'])
+            event['attachment_manifest']=calendar_event_requirements(event)
+            other=data['events'].get(event['event_key'],{})
+            if other.get('uid') and other['uid']!=event.get('existing_uid'):
+                raise ValueError('局部期限须复用已登记的同一UID')
+            if other.get('verified'):
+                if not all(other.get(k)==event.get(k) for k in ('title','notes','start','end','all_day','location')):
+                    raise ValueError('已核实期限的元数据与新方案不同，保留原日程')
+                verify_extras_receipt(event,other)
+                slot.setdefault('partial_receipts',{})[event['event_key']]=other
+        if slot.get('review_status')=='complete':
+            old={(e['event_key'],e['start'],e['source_quote']) for e in slot['decision']['events']}
+            new={(e['event_key'],e['start'],e['source_quote']) for e in decision['events']}
+            if old!=new:raise ValueError('既有局部期限内容变化，需要定点核实')
+            return
+        slot.update(review_status='ready',decision=decision,case_number=doc['case_number'])
+
+
+def apply_page_deadline(docid):
+    return apply_calendar(docid,fast_lookup=True,_page_deadline=True)
+
+
+def verify_physical_date_page(event,document):
+    """Catch an OCR cache assigning a verbatim date clause to the wrong physical page."""
+    if event.get('basis_type')!='document_explicit' or document.get('ocr',{}).get('page_count',0)<2:
+        return
+    import unicodedata
+    from document_ocr import fitz
+    def normalize(value):
+        return re.sub(r'[\s,，。；;：:、]+','',unicodedata.normalize('NFKC',value))
+    quote=normalize(event.get('source_quote',''))
+    if not quote:return
+    sources=[Path(p) for p in document.get('paths',[]) if Path(p).is_file()]
+    original=next((p for p in sources if digest(p)==document['sha256']),None)
+    assert original, '日程日期依据的原件指纹已变化'
+    with fitz.open(original) as pdf:
+        page=event['source_page']
+        assert type(page) is int and 1<=page<=len(pdf), '原件物理页码越界'
+        if quote in normalize(pdf[page-1].get_text()):return
+        for i,physical in enumerate(pdf):
+            if i+1!=page and quote in normalize(physical.get_text()):
+                raise ValueError(f'日期原句位于原PDF物理第{i+1}页，与方案第{page}页不符')
+
+def verify_calendar_receipt(event,rec):
+    assert rec and rec.get('verified') is True
+    assert rec.get('title')==event['title'] and rec.get('start')==event['start']
+    assert rec.get('end')==event['end'] and rec.get('location','')==event.get('location','')
+    assert rec.get('notes')==event['notes'] and rec.get('uid') and rec.get('match_count')==1
+    verify_extras_receipt(event,rec)
+
+def record_receipts(docid,receipts,receipt_only=False,receipt_group=False,page_deadline=False):
+    with transaction() as data:
+        doc=data['sms_page_deadlines' if page_deadline else 'receipt_groups' if receipt_group else 'documents'][docid];decision=doc['receipt_decision' if receipt_only else 'decision'];events=decision['events']
         for event in events:
-            rec=receipts.get(event['event_key']);assert rec and rec.get('verified') is True
-            assert rec.get('title')==event['title'] and rec.get('start')==event['start']
-            assert rec.get('end')==event['end'] and rec.get('location','')==event.get('location','')
-            assert rec.get('notes')==event['notes'] and rec.get('uid') and rec.get('match_count')==1
-            verify_extras_receipt(event,rec)
+            rec=receipts.get(event['event_key'])
+            verify_calendar_receipt(event,rec)
             data['events'][event['event_key']]=rec
         doc['receipt_events' if receipt_only else 'events']=[x['event_key'] for x in events]
         doc['receipt_review_status' if receipt_only else 'review_status']='attention' if decision.get('unresolved') else 'complete'
@@ -443,7 +559,7 @@ def refresh_attachment_sync(event_key):
         fcntl.flock(lock,fcntl.LOCK_EX)
         data=json.loads(LEDGER.read_text());previous=data.get('events',{}).get(event_key,{})
         assert previous.get('verified') is True and previous.get('metadata_verified') is True and not previous.get('calendar_removed_by_receipt_merge'), '仅重查仍在日历中的已核验事项'
-        candidates=list(data.get('receipt_groups',{}).values())+list(data.get('documents',{}).values())
+        candidates=list(data.get('receipt_groups',{}).values())+list(data.get('sms_page_deadlines',{}).values())+list(data.get('documents',{}).values())
         event=next((e for item in candidates for slot in ('receipt_decision','decision') for e in item.get(slot,{}).get('events',[]) if e.get('event_key')==event_key),None)
         assert event is not None, '缺少已核验事项的原始附件方案'
         verify_extras_receipt(event,previous)
@@ -473,110 +589,154 @@ def refresh_attachment_sync(event_key):
                         if item.get(slot,{}).get(event_key,{}).get('uid')==previous['uid']:item[slot][event_key]=refreshed
         return refreshed
 
-def apply_calendar(docid,receipt_only=False,fast_lookup=False,_receipt_group=False):
-    import subprocess,tempfile
+def _apply_calendar_event(event,docid,bucket,partial_key,previous,fast_lookup,temp):
+    """Persist the UID before attachment work so a retry can only inspect that event."""
+    import subprocess
+    plan=Path(temp)/'plan.json'
+    receipt=Path(temp)/'receipts.json'
+    candidate=dict(event)
+    candidate.pop('trusted_calendar_lookup',None)
+    if (previous.get('verified') and previous.get('uid') and previous['uid']==event.get('existing_uid')
+            and event.get('expected_previous_title')==previous.get('title')
+            and event.get('expected_previous_notes')==previous.get('notes')):
+        signed={(x['source_path'],x['sha256']) for x in previous.get('attachments',[]) if x.get('content_verified')}
+        desired={(x['source_path'],x['sha256']) for x in event['attachment_manifest']}
+        changed=any(previous.get(k)!=event.get(k) for k in ('title','notes','start','end','all_day'))
+        if changed or not desired<=signed:
+            # The JXA writer checks the expected live title/notes and updates this UID in place.
+            previous={}
+    if previous.get('uid'):
+        # Metadata may already be saved even when attachment readback
+        # failed. Inspect the complete original plan before any write.
+        error_kind='partial_metadata_mismatch';helper_code=None
+        try:
+            assert not candidate.get('existing_uid') or candidate['existing_uid']==previous['uid'], '中断恢复 UID 冲突'
+            assert previous.get('metadata_verified') is True, '中断回执缺少已核验元数据'
+            assert all(previous.get(k)==event.get(k) for k in ('title','notes','start','end','all_day')), '中断回执与当前方案不一致'
+            assert previous.get('location','')==event.get('location',''), '中断回执地点与当前方案不一致'
+            extra_plan={**event,'uid':previous['uid'],'calendar':CALENDAR_NAME,
+                        'start_timestamp':datetime.fromisoformat(previous['start_utc'].replace('Z','+00:00')).timestamp(),
+                        'end_timestamp':datetime.fromisoformat(previous['end_utc'].replace('Z','+00:00')).timestamp()}
+            extra_file=Path(temp)/'recovery-inspect.json';extra_file.write_text(json.dumps(extra_plan,ensure_ascii=False))
+            error_kind='inspection_transport_failed'
+            result=run_attachment_helper('review-inspect',extra_file)
+            if result.returncode:
+                helper_code=result.returncode
+                error_kind={66:'source_pdf_unreadable',70:'calendar_metadata_changed',71:'attachment_inspection_unsupported',
+                            74:'alarm_unverified',75:'attachment_content_unverified',77:'calendar_permission_unavailable',
+                            80:'duplicate_attachment_guard'}.get(helper_code,'inspection_failed')
+                raise RuntimeError('已有日程只读核验未通过：'+error_kind)
+            error_kind='invalid_inspection_receipt'
+            extra=json.loads(result.stdout)
+            assert extra.get('uid')==previous['uid'] and extra.get('event_key')==event['event_key'], '附件回执对象不符'
+            verify_extras_receipt(event,extra)
+        except Exception as exc:
+            if isinstance(exc,subprocess.TimeoutExpired):error_kind='inspection_timeout'
+            failure={'stage':'review-inspect','kind':error_kind,'error_type':type(exc).__name__,'checked_at':datetime.now().isoformat()}
+            if helper_code is not None:failure['helper_exit_code']=helper_code
+            with transaction() as state:state[bucket][docid].setdefault('calendar_recovery_errors',{})[event['event_key']]=failure
+            raise
+        rec={**previous,**extra,'verified':True}
+        return rec
+    rec=None
+    payload={'calendar_name':CALENDAR_NAME,'mode':'apply','events':[candidate]}
+    if fast_lookup:
+        # This top-level hint is generated under calendar_review.lock.
+        # Never promote a model-supplied hint from a decision/event.
+        snapshot=calendar_marker_snapshot([candidate])
+        if snapshot is not None:payload['trusted_calendar_lookup']=snapshot
+    plan.write_text(json.dumps(payload,ensure_ascii=False))
+    result=subprocess.run(['/usr/bin/osascript','-l','JavaScript',str(Path(__file__).with_name('court_review_calendar.js')),str(plan),str(receipt)],capture_output=True,text=True,timeout=300)
+    if receipt.exists():
+        rec=json.loads(receipt.read_text()).get(event['event_key'])
+        if rec:
+            with transaction() as state:state[bucket][docid].setdefault(partial_key,{})[event['event_key']]=rec
+    if result.returncode:raise RuntimeError('日历写入或核验失败：'+result.stderr[:500])
+    assert rec, '日历未返回事项回执'
+    assert rec.get('metadata_verified') is True and rec.get('uid'), '文本日程尚未回读'
+    extra_plan={**event,'uid':rec['uid'],'calendar':CALENDAR_NAME,
+                'start_timestamp':datetime.fromisoformat(rec['start_utc'].replace('Z','+00:00')).timestamp(),
+                'end_timestamp':datetime.fromisoformat(rec['end_utc'].replace('Z','+00:00')).timestamp()}
+    extra_file=Path(temp)/'extras.json';extra_file.write_text(json.dumps(extra_plan,ensure_ascii=False))
+    from attachment_upload_recovery import consent_time
+    future=bool(event.get('sms_calendar_policy') is True and rec.get('workflow_created_at') and not event.get('existing_uid') and consent_time(STATE_DIR))
+    if future:
+        result=run_attachment_helper('review-sync',extra_file,force_native=True,use_future=True)
+        if result.returncode==77:  # Calendar access was denied before any mutation.
+            result=run_attachment_helper('review-sync',extra_file)
+    else:result=run_attachment_helper('review-sync',extra_file)
+    if result.returncode:raise RuntimeError('PDF附件或提前提醒未完成核验：'+result.stderr[:300])
+    extra=json.loads(result.stdout)
+    assert extra.get('uid')==rec['uid'] and extra.get('event_key')==event['event_key'], '附件回执对象不符'
+    verify_extras_receipt(event,extra)
+    rec.update(extra);rec['verified']=True
+    return rec
+
+
+def apply_calendar(docid,receipt_only=False,fast_lookup=False,_receipt_group=False,_page_deadline=False):
+    import tempfile
+    bucket='sms_page_deadlines' if _page_deadline else 'receipt_groups' if _receipt_group else 'documents'
+    status_key='receipt_review_status' if receipt_only else 'review_status'
+    partial_key='receipt_partial_receipts' if receipt_only else 'partial_receipts'
+    decision_key='receipt_decision' if receipt_only else 'decision'
     with (STATE_DIR/'calendar_review.lock').open('a+') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
-        bucket='receipt_groups' if _receipt_group else 'documents'
-        data=json.loads(LEDGER.read_text());doc=data[bucket][docid]
-        decision=doc['receipt_decision' if receipt_only else 'decision']
-        status_key='receipt_review_status' if receipt_only else 'review_status'
-        partial_key='receipt_partial_receipts' if receipt_only else 'partial_receipts'
+        data=json.loads(LEDGER.read_text())
+        doc=data[bucket][docid]
+        decision=doc[decision_key]
         assert doc[status_key]=='ready'
         assert decision.get('calendar_policy_version')==CALENDAR_POLICY_VERSION, '旧版待写方案须重新审查，不直接恢复写入'
+        if _page_deadline:
+            from sms_page_deadline import verify_decision
+            verify_decision(decision,data['documents'][docid],STATE_DIR)
         if receipt_only:
             before_manifest=decision['events'][0].get('attachment_manifest')
             validate_receipt_decision(data,decision,None if _receipt_group else doc)
             assert decision['events'][0]['attachment_manifest']==before_manifest, '日期附件在审查后发生变化'
-        for event in decision['events']:
-            source_doc=data['documents'][event['receipt_documents'][0]['id']] if _receipt_group else doc
-            validate_temporal_metadata(event,source_doc,data['documents'])
-            assert calendar_event_requirements(event)==event.get('attachment_manifest'), '日期附件在审查后发生变化'
         assert ATTACHMENT_HELPER.is_file(), 'PDF附件及提醒核验程序不可用'
-        with tempfile.TemporaryDirectory(prefix='calendar-review-') as temp:
-            plan=Path(temp)/'plan.json';receipt=Path(temp)/'receipts.json'
-            planned_events=[];receipts={}
-            for event in decision['events']:
-                candidate=dict(event)
-                candidate.pop('trusted_calendar_lookup',None)
-                previous=doc.get(partial_key,{}).get(event['event_key'],{})
-                if previous.get('uid'):
-                    # Metadata may already be saved even when attachment readback
-                    # failed. Inspect the complete original plan before any write.
-                    error_kind='partial_metadata_mismatch';helper_code=None
-                    try:
-                        assert not candidate.get('existing_uid') or candidate['existing_uid']==previous['uid'], '中断恢复 UID 冲突'
-                        assert previous.get('metadata_verified') is True, '中断回执缺少已核验元数据'
-                        assert all(previous.get(k)==event.get(k) for k in ('title','notes','start','end','all_day')), '中断回执与当前方案不一致'
-                        assert previous.get('location','')==event.get('location',''), '中断回执地点与当前方案不一致'
-                        extra_plan={**event,'uid':previous['uid'],'calendar':CALENDAR_NAME,
-                                    'start_timestamp':datetime.fromisoformat(previous['start_utc'].replace('Z','+00:00')).timestamp(),
-                                    'end_timestamp':datetime.fromisoformat(previous['end_utc'].replace('Z','+00:00')).timestamp()}
-                        extra_file=Path(temp)/'recovery-inspect.json';extra_file.write_text(json.dumps(extra_plan,ensure_ascii=False))
-                        error_kind='inspection_transport_failed'
-                        result=run_attachment_helper('review-inspect',extra_file)
-                        if result.returncode:
-                            helper_code=result.returncode
-                            error_kind={66:'source_pdf_unreadable',70:'calendar_metadata_changed',71:'attachment_inspection_unsupported',
-                                        74:'alarm_unverified',75:'attachment_content_unverified',77:'calendar_permission_unavailable',
-                                        80:'duplicate_attachment_guard'}.get(helper_code,'inspection_failed')
-                            raise RuntimeError('已有日程只读核验未通过：'+error_kind)
-                        error_kind='invalid_inspection_receipt'
-                        extra=json.loads(result.stdout)
-                        assert extra.get('uid')==previous['uid'] and extra.get('event_key')==event['event_key'], '附件回执对象不符'
-                        verify_extras_receipt(event,extra)
-                    except Exception as exc:
-                        if isinstance(exc,subprocess.TimeoutExpired):error_kind='inspection_timeout'
-                        failure={'stage':'review-inspect','kind':error_kind,'error_type':type(exc).__name__,'checked_at':datetime.now().isoformat()}
-                        if helper_code is not None:failure['helper_exit_code']=helper_code
-                        with transaction() as state:state[bucket][docid].setdefault('calendar_recovery_errors',{})[event['event_key']]=failure
-                        raise
-                    rec={**previous,**extra,'verified':True};receipts[event['event_key']]=rec
-                    with transaction() as state:
-                        current=state[bucket][docid]
-                        current.setdefault(partial_key,{})[event['event_key']]=rec
-                        current.get('calendar_recovery_errors',{}).pop(event['event_key'],None)
-                    continue
-                planned_events.append(candidate)
-            if planned_events:
-                payload={'mode':'apply','events':planned_events,'calendar_name':CALENDAR_NAME}
-                if fast_lookup:
-                    # This top-level hint is generated under calendar_review.lock.
-                    # Never promote a model-supplied hint from a decision/event.
-                    snapshot=calendar_marker_snapshot(planned_events)
-                    if snapshot is not None:payload['trusted_calendar_lookup']=snapshot
-                plan.write_text(json.dumps(payload,ensure_ascii=False))
-                result=subprocess.run(['/usr/bin/osascript','-l','JavaScript',str(Path(__file__).with_name('court_review_calendar.js')),str(plan),str(receipt)],capture_output=True,text=True,timeout=300)
-                if receipt.exists():
-                    receipts.update(json.loads(receipt.read_text()))
-                    with transaction() as state:state[bucket][docid][partial_key]=receipts
-                if result.returncode:raise RuntimeError('日历写入或核验失败：'+result.stderr[:500])
-            for event in planned_events:
-                rec=receipts[event['event_key']]
-                assert rec.get('metadata_verified') is True and rec.get('uid'), '文本日程尚未回读'
-                extra_plan={**event,'uid':rec['uid'],'calendar':CALENDAR_NAME,
-                            'start_timestamp':datetime.fromisoformat(rec['start_utc'].replace('Z','+00:00')).timestamp(),
-                            'end_timestamp':datetime.fromisoformat(rec['end_utc'].replace('Z','+00:00')).timestamp()}
-                extra_file=Path(temp)/'extras.json';extra_file.write_text(json.dumps(extra_plan,ensure_ascii=False))
-                result=run_attachment_helper('review-sync',extra_file)
-                if result.returncode:raise RuntimeError('PDF附件或提前提醒未完成核验：'+result.stderr[:300])
-                extra=json.loads(result.stdout)
-                assert extra.get('uid')==rec['uid'] and extra.get('event_key')==event['event_key'], '附件回执对象不符'
-                verify_extras_receipt(event,extra)
-                rec.update(extra);rec['verified']=True
-                atomic(receipt,receipts)
-                with transaction() as state:state[bucket][docid][partial_key]=receipts
-            record_receipts(docid,receipts,receipt_only=receipt_only,receipt_group=_receipt_group)
-            return receipts
-
-
+        receipts={}
+        errors=[]
+        for event in decision['events']:
+            key=event['event_key']
+            try:
+                if _page_deadline:
+                    group=data.get('receipt_groups',{}).get(event['paired_receipt_key'],{})
+                    listed=any(d.get('event_key')==key and d.get('date')==event['due_date']
+                               for g in group.get('receipt_decision',{}).get('events',[]) for d in g.get('due_dates',[])
+                               if any(m.get('id')==docid for m in g.get('receipt_documents',[])))
+                    if not listed:raise ValueError('对应收件方案缺少本件和已核定到期日')
+                source_doc=data['documents'][docid] if _page_deadline else data['documents'][event['receipt_documents'][0]['id']] if _receipt_group else doc
+                validate_temporal_metadata(event,source_doc,data['documents'])
+                verify_physical_date_page(event,source_doc)
+                assert calendar_event_requirements(event)==event.get('attachment_manifest'), '日期附件在审查后发生变化'
+                previous=doc.get(partial_key,{}).get(key,{})
+                with tempfile.TemporaryDirectory(prefix='calendar-review-') as temp:
+                    rec=_apply_calendar_event(event,docid,bucket,partial_key,previous,fast_lookup,temp)
+                verify_calendar_receipt(event,rec)
+                with transaction() as state:
+                    current=state[bucket][docid]
+                    assert current[decision_key]==decision, '处理期间方案已更新，须按最新方案恢复'
+                    current.setdefault(partial_key,{})[key]=rec
+                    current.get('calendar_recovery_errors',{}).pop(key,None)
+                    # Publish this event even if a different installment fails later.
+                    state['events'][key]=rec
+                    from attachment_upload_recovery import record_creation
+                    record_creation(state,event,rec,STATE_DIR)
+                receipts[key]=rec
+            except Exception as exc:
+                errors.append(exc)
+                with transaction() as state:
+                    failure=state[bucket][docid].setdefault('calendar_recovery_errors',{})
+                    failure.setdefault(key,{'stage':'calendar-event','kind':type(exc).__name__,
+                                            'checked_at':datetime.now().isoformat()})
+        if errors:raise errors[0]
+        record_receipts(docid,receipts,receipt_only=receipt_only,receipt_group=_receipt_group,page_deadline=_page_deadline)
+        return receipts
 
 def receipt_snapshot(rec):
     fields=('uid','title','notes','start_utc','end_utc','location','all_day')
     assert all(field in rec for field in fields), '缺少日程原始快照'
     return {key:rec[key] for key in fields}
-
-
 
 def main():
     ap=argparse.ArgumentParser();sub=ap.add_subparsers(dest='command',required=True)

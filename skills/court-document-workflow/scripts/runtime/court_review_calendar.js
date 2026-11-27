@@ -92,6 +92,43 @@ function run(argv) {
   if(!Array.isArray(matches)||matches.some(row=>!row||typeof row.uid!=='string'||!row.uid||typeof row.title!=='string'||typeof row.notes!=='string'||!row.notes.split(/\r?\n/).includes(marker)))return null;
   return matches;
  }
+
+ function verifyManualReceipt(p, e, actual, marker) {
+  const snap=p.manual_receipt_snapshot, match=p.manual_receipt_match;
+  if(p.event_kind!=='receipt'||p.metadata_only!==true||!snap||!match||!snap.uid||
+     p.existing_uid!==snap.uid||actual.uid!==snap.uid||!snap.all_day||!actual.all_day||
+     actual.title!==snap.title||p.title!==snap.title||actual.location!==snap.location||
+     actual.location!==(p.location||'')||!norm(actual.title).includes(norm(p.case_number))||
+     !/收到|收件/.test(actual.title)||!match.title_label||norm(match.title_label).length<4||
+     !norm(actual.title).includes(norm(match.title_label))||
+     !p.receipt_documents.some(m=>m.id===match.member_id)||
+     typeof match.source_label!=='string'||norm(match.source_label).length<4||
+     new Date(actual.start_utc).valueOf()!==new Date(snap.start_utc).valueOf()||
+     new Date(actual.end_utc).valueOf()!==new Date(snap.end_utc).valueOf()||
+     new Date(actual.start_utc).valueOf()!==new Date(p.start).valueOf()||
+     new Date(actual.end_utc).valueOf()!==new Date(p.end).valueOf())
+   throw new Error('人工收件日程与逐项快照或材料依据不符');
+  const begin='【法院材料自动登记】',end='【自动登记结束】';
+  const block=p.notes.slice(p.notes.indexOf(begin),p.notes.indexOf(end)+end.length);
+  if(p.notes.split(begin).length!==2||p.notes.split(end).length!==2||
+     !block.split(/\r?\n/).includes(marker)||p.expected_previous_title!==snap.title||
+     p.expected_previous_notes!==snap.notes)throw new Error('人工收件备注缺少完整边界或原始快照');
+  let expected;
+  if(snap.notes.includes(begin)){
+   if(snap.notes.split(begin).length!==2||snap.notes.split(end).length!==2||
+      !snap.notes.split(/\r?\n/).includes(marker))throw new Error('旧人工收件备注区无法精确定位');
+   expected=snap.notes.slice(0,snap.notes.indexOf(begin))+block+snap.notes.slice(snap.notes.indexOf(end)+end.length);
+  }else expected=snap.notes+(snap.notes?'\n\n':'')+block;
+  if(expected!==p.notes||(actual.notes!==snap.notes&&actual.notes!==p.notes))
+   throw new Error('人工收件备注已变更或自动更新未完整保留人工内容');
+  if(cal.writable()!==true||e.attendees().length||e.recurrence())throw new Error('人工日程含邀请、重复规则或无法原地修改');
+  const start=new Date(p.start), dayStart=start.valueOf(), dayEnd=dayStart+86400000;
+  const day=cal.events.whose({startDate:{_greaterThan:new Date(dayStart-1),_lessThan:new Date(dayEnd)}})();
+  const receipts=day.map(read).filter(row=>
+   (norm(row.title).includes(norm(p.case_number))&&/收到|收件/.test(row.title))||
+   row.notes.split(/\r?\n/).includes(marker));
+  if(receipts.length!==1||receipts[0].uid!==actual.uid)throw new Error('人工收件同日唯一性在写入前发生变化');
+ }
  if(data.mode==='read')return JSON.stringify(readColumns());
  if(data.mode!=='apply')throw new Error('unsupported mode');
  const receipts={};
@@ -109,9 +146,10 @@ function run(argv) {
    candidates=byUid(p.existing_uid);
    if(candidates.length!==1)throw new Error('已有日程与案号不匹配');
    beforeSnapshot=read(candidates[0]);
-   if(!norm(beforeSnapshot.notes).includes(norm(p.case_number)))throw new Error('已有日程与案号不匹配');
+   if(p.manual_receipt_origin)verifyManualReceipt(p,candidates[0],beforeSnapshot,marker);
+   else if(!norm(beforeSnapshot.notes).includes(norm(p.case_number)))throw new Error('已有日程与案号不匹配');
    if(p.expected_previous_title!==undefined&&beforeSnapshot.title!==p.expected_previous_title&&beforeSnapshot.title!==p.title)throw new Error('日程标题在审查后已变化，须重新核对以保留人工内容');
-   if(p.expected_previous_notes!==undefined&&beforeSnapshot.notes!==p.expected_previous_notes)throw new Error('中断后备注已变化，须重新审查以保留人工内容');
+   if(p.expected_previous_notes!==undefined&&beforeSnapshot.notes!==p.expected_previous_notes&&!(p.manual_receipt_origin&&beforeSnapshot.notes===p.notes))throw new Error('中断后备注已变化，须重新审查以保留人工内容');
    if(new Date(beforeSnapshot.start_utc).valueOf()!==start.valueOf()&&!p.supersession_verified)throw new Error('排期变更关系未核实');
   }else{
    const snapshot=prelookup(p,marker);
@@ -136,8 +174,18 @@ function run(argv) {
    const old=beforeSnapshot||read(e),endDifference=new Date(old.end_utc).valueOf()-end.valueOf();
    if(new Date(old.start_utc).valueOf()!==start.valueOf()||!(endDifference===0||(p.all_day&&endDifference===-1000))||old.location!==(p.location||'')||old.all_day!==!!p.all_day)throw new Error('内容修复不得改变日期、地点或全天状态');
   }
+  if(!e&&p.event_kind==='receipt'&&p.sms_manual_receipt_check===true){
+   const window=cal.events.whose({startDate:{_greaterThan:new Date(start.valueOf()-1),_lessThan:new Date(start.valueOf()+86400000)}})();
+   if(window.map(read).some(row=>norm(row.title).includes(norm(p.case_number))&&/收到|收件/.test(row.title)))
+    throw new Error('同案同日已有未绑定的收件日程，须按原UID核实后处理');
+  }
+  if(p.manual_receipt_origin&&!e)throw new Error('人工收件UID不存在，停止新建');
+  const createdAt=!e ? new Date().toISOString() : null;
   if(!e){e=app.Event({summary:p.title,startDate:start,endDate:end,description:p.notes,location:p.location||'',alldayEvent:!!p.all_day});cal.events.push(e);}
-  else if(p.metadata_only){e.summary=p.title;e.description=p.notes;}
+  else if(p.manual_receipt_origin){
+   const fresh=read(e);verifyManualReceipt(p,e,fresh,marker);
+   if(fresh.notes!==p.notes)e.description=p.notes;
+  }else if(p.metadata_only){e.summary=p.title;e.description=p.notes;}
   else{e.alldayEvent=false;e.summary=p.title;e.startDate=start;e.endDate=end;e.description=p.notes;e.location=p.location||'';e.alldayEvent=!!p.all_day;}
   const uid=e.uid();
   // Fresh lookup after save, not the in-memory object alone.
@@ -147,6 +195,7 @@ function run(argv) {
   const matches=rangeMatches(new Date(start.valueOf()-86400000).toISOString(),new Date(end.valueOf()+86400000).toISOString(),marker);
   if(actual.title!==p.title||new Date(actual.start_utc).valueOf()!==start.valueOf()||!(new Date(actual.end_utc).valueOf()===end.valueOf()||(p.all_day&&new Date(actual.end_utc).valueOf()+1000===end.valueOf()))||actual.notes!==p.notes||actual.location!==(p.location||'')||actual.all_day!==!!p.all_day||matches.length!==1)throw new Error('回读校验不一致 '+JSON.stringify({start:actual.start_utc,end:actual.end_utc,all_day:actual.all_day,expected_start:p.start,expected_end:p.end,title_ok:actual.title===p.title,notes_ok:actual.notes===p.notes,location_ok:actual.location===(p.location||''),matches:matches.length}));
   receipts[p.event_key]=Object.assign(actual,{verified:false,metadata_verified:true,start:p.start,end:p.end,match_count:matches.length});
+  if(createdAt)receipts[p.event_key].workflow_created_at=createdAt;
   if(argv[1])$.NSString.alloc.initWithUTF8String(JSON.stringify(receipts)).writeToFileAtomicallyEncodingError(argv[1],true,$.NSUTF8StringEncoding,null);
  }
  return JSON.stringify(receipts);

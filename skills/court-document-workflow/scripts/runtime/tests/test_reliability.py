@@ -14,6 +14,7 @@ class RepairTests(unittest.TestCase):
  def test_save_keeps_all_pending(self):
   s=self.state();s['pending_summons']=[{'path':str(i)} for i in range(220)];m.save_state(s);self.assertEqual(len(m.load_state()['pending_summons']),220)
  def test_failure_persisted_and_cursor_advances_safely(self):
+  m.sms_model_guard.initialize(self.root,[],100,datetime.datetime(2026,1,1,tzinfo=datetime.timezone.utc))
   m.save_state(self.state());date=(datetime.datetime(2026,10,15)-datetime.datetime(2001,1,1)).total_seconds()*1e9
   with mock.patch.object(m,'fetch_new_messages',return_value=[{'rowid':101,'date':date,'text':'法院'}]),mock.patch.object(m,'process_message',side_effect=TimeoutError()),mock.patch.object(m,'retry_pending_reports'),mock.patch.object(m,'retry_pending_summons'),mock.patch.object(m,'retry_pending_reminders'):
    self.assertEqual(m.main(),0)

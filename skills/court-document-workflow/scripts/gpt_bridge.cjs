@@ -2,7 +2,7 @@
 // never reads, copies or sends account credentials or calls private HTTP routes.
 const fs=require('fs'),os=require('os'),path=require('path'),cp=require('child_process'),crypto=require('crypto');
 const CLI=process.env.COURT_CODEX_CLI||'/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex';
-const VERIFIED_CLI_VERSION='0.167.0-alpha.4.1';
+const VERIFIED_CLI_VERSION='0.171.0-alpha.13.2';
 const MODEL='gpt-6.1-sol',EFFORT='max',TIMEOUT_MS=1800000,MAX_OUTPUT_BYTES=16*1024*1024;
 const DISABLED=['shell_tool','apps','browser_use','browser_use_external','browser_use_full_cdp_access','computer_use','in_app_browser','plugins','remote_plugin','multi_agent','multi_agent_v2','hooks','memories','chronicle','shell_snapshot','view_image','image_generation','skill_search','skill_mcp_dependency_install','workspace_dependencies','artifact','code_mode','code_mode_host','goals','tool_suggest','auth_elicitation','sleep_tool','request_permissions_tool'];
 const CLOSED_CODE_MODE='Code Mode is unavailable because code-mode host is disabled.';
@@ -49,7 +49,7 @@ function verifyCliVersion(versionRunner=cp.execFileSync){
  let output;
  try{output=versionRunner(CLI,['--version'],{encoding:'utf8',timeout:5000,env:childEnvironment(),stdio:['ignore','pipe','pipe']});}
  catch{throw new GptError('MODEL_GPT_RUNTIME','runtime_unavailable');}
- if(String(output).trim()!=='codex-cli '+VERIFIED_CLI_VERSION)throw new GptError('MODEL_GPT_CONFIG','configuration_rejected');
+ if(String(output).trim()!=='codex-cli '+VERIFIED_CLI_VERSION)throw new GptError('MODEL_GPT_CONFIG','configuration_rejected',{configuration_stage:'cli_version_gate',expected_cli_version:VERIFIED_CLI_VERSION});
  return VERIFIED_CLI_VERSION;
 }
 function classifyFailure(text){
