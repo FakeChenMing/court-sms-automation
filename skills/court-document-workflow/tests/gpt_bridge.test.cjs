@@ -69,6 +69,14 @@ async function main(){
   assert.equal(spawns,2);assert.equal(upgraded.runtime.cli_version,'0.172.0-alpha.1');assert(fs.existsSync(cacheFile));checks++;
   const cachedRun=await bridge.requestModel(request,{versionRunner:()=>'codex-cli 0.172.0-alpha.1\n',autoVerifyNewVersion:true,versionCachePath:cacheFile,cliSha:'sha-test-1',spawnImpl:countingSpawn});
   assert.equal(spawns,3);assert.equal(cachedRun.runtime.cli_version,'0.172.0-alpha.1');checks++;
+  const badCacheFile=path.join(tempCacheDir,'bad_cache.json');
+  for(const badProbeText of ['{"contract_ok":false}','{}','{"contract_ok":true,"extra":1}']){
+   await assert.rejects(
+    bridge.requestModel(request,{versionRunner:()=>'codex-cli 0.173.0\n',autoVerifyNewVersion:true,versionCachePath:badCacheFile,cliSha:'sha-bad',spawnImpl:fakeSpawn({kind:'final',tool_calls:[],final_text:badProbeText})}),
+    e=>e.code==='MODEL_GPT_CONFIG'&&e.diagnostic.configuration_stage==='cli_contract_probe'
+   );
+   assert(!fs.existsSync(badCacheFile));checks++;
+  }
   await assert.rejects(bridge.requestModel(request,{versionRunner:()=>'codex-cli 0.149.1\n',autoVerifyNewVersion:true,versionCachePath:cacheFile,spawnImpl:()=>{throw Error('must not spawn old cli');}}),/MODEL_GPT_CONFIG/);checks++;
  }finally{fs.rmSync(tempCacheDir,{recursive:true,force:true});}
  console.log(`${checks} isolated GPT bridge checks passed`);

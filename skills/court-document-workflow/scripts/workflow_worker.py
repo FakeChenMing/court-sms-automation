@@ -1142,6 +1142,13 @@ def run_reviewed_request(document_id):
 
 
 CASE_EXTRACT_RE=re.compile(r'[（(]\s*(20\d{2})\s*[）)]\s*([\u3400-\u9fffA-Za-z0-9\s]{3,30}?号)')
+STANDARD_COURT_CASE_RE=re.compile(
+ r'^（20\d{2}）'
+ r'(?:最高法|解放军|(?:京|津|沪|渝|冀|豫|云|辽|黑|湘|皖|鲁|新|苏|浙|赣|鄂|桂|甘|晋|蒙|陕|吉|闽|贵|粤|青|藏|川|宁|琼|兵|军|测)(?:\d{2}|\d{4})?)'
+ r'(?:知民|知刑|知行|民|刑|行|执|破|强清|清|算|赔|财保|行为保全|行保|诉前调确|诉前调|诉前保|调确|司惩|司救|认港|认澳|认台|协外认|辖)'
+ r'[\u4e00-\u9fff]{0,4}'
+ r'\d{1,10}号$'
+)
 AUX_CASE_EXTRACT_RE=re.compile(r'委鉴|评估')
 
 
@@ -1164,53 +1171,54 @@ def _extract_first_page_cases(doc):
  found=set();quotes={}
  for m in CASE_EXTRACT_RE.finditer(text):
   c=ledger.canonical_case('（'+m.group(1)+'）'+re.sub(r'\s+','',m.group(2)))
-  if c and not AUX_CASE_EXTRACT_RE.search(c):
+  if c and STANDARD_COURT_CASE_RE.fullmatch(c) and not AUX_CASE_EXTRACT_RE.search(c):
    found.add(c)
    quotes.setdefault(c,m.group(0).strip())
  return found,quotes.get(next(iter(found)),'') if len(found)==1 else ''
 
 
 async def resolve_unassigned_documents(raw,sms_only=False,preview=False):
- """Assign empty-case documents only when batch provenance and first-page case number are unambiguous."""
+ """Assign empty-case documents strictly per PDF when its own first page has one standard court case number."""
  if preview:return raw
  adm=sms_guard.read_json(STATE/'sms_model_admission.json',{})
- unassigned=[d for d in raw.get('documents',{}).values() if not d.get('case_number') and d.get('review_status')=='pending']
+ unassigned=[d for d in raw.get('documents',{}).values() if not d.get('case_number') and d.get('review_status')=='pending'
+             and (not sms_only or sms_guard.within_policy(adm,d))]
  if not unassigned:return raw
- batches=defaultdict(list)
+ per_doc={}
+ rowid_cases=defaultdict(set)
  for d in unassigned:
-  if sms_only and not sms_guard.within_policy(adm,d):continue
+  cases,quote=await asyncio.to_thread(_extract_first_page_cases,d)
   rowids=sorted({x.get('source_rowid') for x in d.get('deliveries',[]) if isinstance(x.get('source_rowid'),int) and x['source_rowid']>0})
-  bkey=('sms_rowid',rowids[0]) if len(rowids)==1 else ('folder',str(Path((d.get('paths') or [''])[0]).parent))
-  batches[bkey].append(d)
- if not batches:return raw
+  s_rowid=rowids[0] if len(rowids)==1 else None
+  per_doc[d['id']]=(d,cases,quote,s_rowid)
+  if s_rowid is not None and len(cases)==1:
+   rowid_cases[s_rowid].update(cases)
+ conflicting_rowids={rid for rid,cs in rowid_cases.items() if len(cs)>1}
  updated=False
- for bkey,members in batches.items():
-  batch_cases=set();evidence={}
-  ambiguous=False
-  for d in members:
-   cases,quote=await asyncio.to_thread(_extract_first_page_cases,d)
-   if len(cases)>1:ambiguous=True;break
-   if len(cases)==1:
-    c=next(iter(cases));batch_cases.add(c)
-    evidence.setdefault(c,{'source_doc':d['id'],'source_sha256':d['sha256'],'source_page':1,'source_quote':quote})
-  with ledger.transaction() as state:
-   if not ambiguous and len(batch_cases)==1:
-    resolved=next(iter(batch_cases));proof=evidence[resolved]
-    for d in members:
-     saved=state['documents'].get(d['id'])
-     if saved and not saved.get('case_number'):
-      saved['case_number']=resolved
-      saved['case_resolution_evidence']={**proof,'batch_key':list(bkey),'resolved_at':datetime.now(TZ).isoformat()}
-      saved.pop('unassigned_issue',None)
-      updated=True
+ with ledger.transaction() as state:
+  for doc_id,(d,cases,quote,s_rowid) in per_doc.items():
+   saved=state['documents'].get(doc_id)
+   if not saved or saved.get('case_number'):continue
+   if len(cases)==1 and s_rowid not in conflicting_rowids:
+    resolved=next(iter(cases))
+    saved['case_number']=resolved
+    saved['case_resolution_evidence']={
+     'source_doc':doc_id,'source_sha256':d['sha256'],'source_page':1,'source_quote':quote,
+     'source_rowid':s_rowid,'resolved_at':datetime.now(TZ).isoformat()
+    }
+    saved.pop('unassigned_issue',None)
     ctx=state.setdefault('cases',{}).setdefault(resolved,{'revision':0})
     ctx['revision']=ctx.get('revision',0)+1
+    updated=True
    else:
-    reason='同批原件出现多个不同案号，停止自动归案' if (ambiguous or len(batch_cases)>1) else '原件首页未能唯一识别标准案号，待核实归案'
-    for d in members:
-     saved=state['documents'].get(d['id'])
-     if saved and not saved.get('case_number') and saved.get('unassigned_issue')!=reason:
-      saved['unassigned_issue']=reason;updated=True
+    if s_rowid in conflicting_rowids:
+     reason='同条短信送达材料出现多个不同案号，停止自动归案'
+    elif len(cases)>1:
+     reason='原件首页出现多个不同案号，停止自动归案'
+    else:
+     reason='原件首页未能唯一识别标准案号，待核实归案'
+    if saved.get('unassigned_issue')!=reason:
+     saved['unassigned_issue']=reason;updated=True
  return json.loads(ledger.LEDGER.read_text()) if updated else raw
 
 
@@ -1223,7 +1231,7 @@ async def run(max_cases=8,preview=False,selected=None,sms_only=False,recover_doc
   except BlockingIOError:
    if recover_document:raise RuntimeError('文书工作流正在运行，请稍后恢复指定文书')
    return
-  sms_guard.record_loaded(STATE,'worker','sms-calendar-independent-items-20261130-v7')
+  sms_guard.record_loaded(STATE,'worker','sms-calendar-independent-items-20261130-v8')
   raw=json.loads(ledger.LEDGER.read_text());groups=defaultdict(list)
   if recover_document:
    if not sms_only or preview or not recovery_mode:raise ValueError('定点恢复须指定短信模式、文书标识及恢复阶段')

@@ -169,7 +169,9 @@ async function probeCliContract(cliVersion,options={}){
   const raw=await runChild(cliArgs(root),prompt,root,{...options,timeoutMs:options.probeTimeoutMs??PROBE_TIMEOUT_MS});
   const audit=inspectEvents(raw);
   let envelope;try{envelope=JSON.parse(fs.readFileSync(path.join(root,'answer.json'),'utf8'));}catch{throw new GptError('MODEL_GPT_CONFIG','configuration_rejected',{configuration_stage:'cli_contract_probe'});}
-  decodeEnvelope(envelope,[],audit,cliVersion);
+  const decoded=decodeEnvelope(envelope,[],audit,cliVersion);
+  let probePayload;try{probePayload=JSON.parse(decoded.content[0].text);}catch{throw Error('invalid_probe_payload');}
+  if(!probePayload||typeof probePayload!=='object'||Array.isArray(probePayload)||Object.keys(probePayload).join(',')!=='contract_ok'||probePayload.contract_ok!==true)throw Error('probe_contract_not_ok');
  }catch(err){
   if(err instanceof GptError&&['MODEL_GPT_AUTH','MODEL_GPT_QUOTA','MODEL_GPT_RATE_LIMIT','MODEL_GPT_TIMEOUT','MODEL_GPT_TRANSPORT'].includes(err.code))throw err;
   throw new GptError('MODEL_GPT_CONFIG','configuration_rejected',{configuration_stage:'cli_contract_probe'});

@@ -421,11 +421,12 @@ def reconcile(root, jobs, db_path, decode, is_court, normalize, supported, *, pr
             continue
         msg=job['message']; stamp=msg.get('date')
         record=items.get(key)
-        if job.get('split_merged_into') and not (preview or verify or subset or force):
-            if not record or record.get('status') != 'document_workflow':
-                items[key] = {'source_rowid': int(key), 'status': 'document_workflow',
-                              'split_merged_into': job['split_merged_into'], 'plans': [], 'receipts': {}, 'source_issue': ''}
-                guard.atomic(path, queue)
+        if job.get('split_merged_into') and subset is None:
+            if not (preview or verify):
+                if not record or record.get('status') != 'document_workflow':
+                    items[key] = {'source_rowid': int(key), 'status': 'document_workflow',
+                                  'split_merged_into': job['split_merged_into'], 'plans': [], 'receipts': {}, 'source_issue': ''}
+                    guard.atomic(path, queue)
             continue
         if record and not (preview or verify or subset or force):
             if record.get('status') in ('complete','document_workflow','source_review') and not (record.get('generic') and job.get('status') in ('manual','retry') and record.get('status')=='document_workflow'):
@@ -448,16 +449,42 @@ def reconcile(root, jobs, db_path, decode, is_court, normalize, supported, *, pr
                 raise ValueError('原短信指纹发生变化')
             sec=stamp/1e9 if stamp>1e10 else stamp
             received=(EPOCH+timedelta(seconds=sec)).astimezone(TZ)
-            case=source_case(body,normalize(body))
+            eval_body=body
+            split_prefix=job.get('split_prefix_rowid')
+            if isinstance(split_prefix, int) and job.get('inherited_case_number'):
+                p_job=jobs.get(str(split_prefix)) or {}
+                p_msg=p_job.get('message') or {}
+                p_hid=int(p_msg.get('handle_id') or 0)
+                cur_hid=int(m.get('handle_id') or 0)
+                if (rowid - split_prefix == 1 and p_job.get('split_merged_into') == rowid
+                        and p_hid > 0 and p_hid == cur_hid):
+                    p_body,p_stamp=native_message(db_path,split_prefix,decode)
+                    p_sec=p_stamp/1e9 if p_stamp>1e10 else p_stamp
+                    if (p_body == p_msg.get('text') and p_stamp == p_msg.get('date')
+                            and guard.message_after_cutoff(root,p_stamp) and -0.5 <= sec - p_sec <= 5.0):
+                        p_case=source_case(p_body,normalize(p_body))
+                        if p_case and p_case == job.get('inherited_case_number'):
+                            case=p_case
+                            eval_body=p_body+'\n'+body
+                        else:
+                            case=source_case(body,normalize(body))
+                    else:
+                        case=source_case(body,normalize(body))
+                else:
+                    case=source_case(body,normalize(body))
+            else:
+                case=source_case(body,normalize(body))
             generic=not supported(body) or job.get('status') in ('retry','manual')
-            nodes,issue=classify(body,case,received,generic)
+            nodes,issue=classify(eval_body,case,received,generic)
             parties=verified_parties(case,root,db_path) if nodes else ('','')
             entries=[plan_node(case,rowid,received.isoformat(timespec='seconds'),sha,n,parties) for n in nodes]
             # A prior SMS fallback remains valid after the attachment later succeeds.
             if old.get('plans') and not entries:
                 entries=old['plans']
             rec={**old,'source_sha256':sha,'source_rowid':rowid,'received_at':received.isoformat(),'case_number':case,
-                 'generic':not bool(classify(body,case,received,False)[0]),'plans':entries,'source_issue':issue}
+                 'generic':not bool(classify(eval_body,case,received,False)[0]),'plans':entries,'source_issue':issue}
+            if eval_body != body:
+                rec['split_prefix_rowid'] = int(split_prefix)
             rec.setdefault('receipts',{})
             if not entries:rec['status']='source_review' if issue else 'document_workflow'
             else:rec['status']='pending'

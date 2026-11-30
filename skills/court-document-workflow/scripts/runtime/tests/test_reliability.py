@@ -113,12 +113,38 @@ class RepairTests(unittest.TestCase):
   t0=(datetime.datetime(2026,11,28,10,0,0)-datetime.datetime(2001,1,1)).total_seconds()*1e9
   jobs={
    '201':{'status':'pending','message':{'rowid':201,'handle_id':9,'date':t0,'text':'【某区人民法院】请查收（2026）测01民初88号案件中你的送达文书。点击链接查阅：'}},
-   '202':{'status':'pending','message':{'rowid':202,'handle_id':9,'date':t0+1e8,'text':'https://zxfw.court.gov.cn/zxfw/#/pagesAjkj/app/wssd/index?qdbh=q1&sdbh=s1'}},
+   '202':{'status':'pending','message':{'rowid':202,'handle_id':9,'date':t0+5e9,'text':'https://zxfw.court.gov.cn/zxfw/#/pagesAjkj/app/wssd/index?qdbh=q1&sdbh=s1'}},
   }
   paired=m.pair_split_court_messages(jobs,self.root)
   self.assertEqual(paired,[('201','202','（2026）测01民初88号')])
   self.assertEqual(jobs['202']['inherited_case_number'],'（2026）测01民初88号')
   self.assertEqual(jobs['201']['status'],'done')
+  jobs['202']['status']='done'
+  import sqlite3, sms_notice_calendar as snc
+  db=self.root/'chat.db'
+  with sqlite3.connect(db) as conn:
+   conn.execute('CREATE TABLE message (ROWID INTEGER PRIMARY KEY, text TEXT, attributedBody BLOB, date INTEGER, is_from_me INTEGER)')
+   conn.execute('INSERT INTO message VALUES (201, ?, NULL, ?, 0)', (jobs['201']['message']['text'], int(t0)))
+   conn.execute('INSERT INTO message VALUES (202, ?, NULL, ?, 0)', (jobs['202']['message']['text'], int(t0+5e9)))
+  snc.reconcile(self.root, jobs, db, m.decode_message_text, lambda t: m.is_court_message(t, m.extract_urls(t)),
+                m.normalize_case_number, lambda t: any(m.parse_zxfw_params(u) for u in m.select_delivery_urls(m.extract_urls(t))))
+  notice_ledger=snc.load(self.root)['messages']
+  self.assertEqual(notice_ledger['201']['status'],'document_workflow')
+  self.assertEqual(notice_ledger['202']['status'],'document_workflow')
+  self.assertEqual(notice_ledger['202']['source_issue'],'')
+  self.assertEqual(snc.health(self.root)['status'],'ok')
+  self.assertEqual(snc.health(self.root)['issues'],[])
+  # Non-adjacent rowids (diff=3) or explanatory text before/after URL must NOT merge
+  gap_jobs={
+   '401':{'status':'pending','message':{'rowid':401,'handle_id':9,'date':t0,'text':'【某区人民法院】请查收（2026）测01民初88号案件中你的送达文书。点击链接查阅：'}},
+   '404':{'status':'pending','message':{'rowid':404,'handle_id':9,'date':t0+1e9,'text':'https://zxfw.court.gov.cn/zxfw/#/pagesAjkj/app/wssd/index?qdbh=q9&sdbh=s9'}},
+  }
+  self.assertEqual(m.pair_split_court_messages(gap_jobs,self.root),[])
+  prefixed_url_jobs={
+   '501':{'status':'pending','message':{'rowid':501,'handle_id':9,'date':t0,'text':'【某区人民法院】请查收（2026）测01民初88号案件中你的送达文书。点击链接查阅：'}},
+   '502':{'status':'pending','message':{'rowid':502,'handle_id':9,'date':t0+1e9,'text':'补充材料请点击链接：https://zxfw.court.gov.cn/zxfw/#/pagesAjkj/app/wssd/index?qdbh=q8&sdbh=s8'}},
+  }
+  self.assertEqual(m.pair_split_court_messages(prefixed_url_jobs,self.root),[])
   # Ambiguous two prefixes from same sender within 5s must NOT merge to prevent cross-case contamination
   ambig={
    '301':{'status':'pending','message':{'rowid':301,'handle_id':9,'date':t0,'text':'【某区人民法院】请查收（2026）测01民初1号送达文书。点击链接查阅：'}},

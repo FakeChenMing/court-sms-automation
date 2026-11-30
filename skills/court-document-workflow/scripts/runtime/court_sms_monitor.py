@@ -57,6 +57,13 @@ OCR_CACHE_VERSION = "mineru-pipeline-v1"
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) CourtSMSMonitor/1.0"
 
 COURT_CASE_RE = re.compile(r"[（(]\s*(20\d{2})\s*[）)]\s*([\u4e00-\u9fffA-Za-z0-9\s]{3,30}?号)")
+STANDARD_COURT_CASE_RE = re.compile(
+    r"^（20\d{2}）"
+    r"(?:最高法|解放军|(?:京|津|沪|渝|冀|豫|云|辽|黑|湘|皖|鲁|新|苏|浙|赣|鄂|桂|甘|晋|蒙|陕|吉|闽|贵|粤|青|藏|川|宁|琼|兵|军|测)(?:\d{2}|\d{4})?)"
+    r"(?:知民|知刑|知行|民|刑|行|执|破|强清|清|算|赔|财保|行为保全|行保|诉前调确|诉前调|诉前保|调确|司惩|司救|认港|认澳|认台|协外认|辖)"
+    r"[\u4e00-\u9fff]{0,4}"
+    r"\d{1,10}号$"
+)
 ORIGIN_CASE_RE = re.compile(r"原案案号[：:]?\s*[（(]\s*(20\d{2})\s*[）)]\s*([\u4e00-\u9fffA-Za-z0-9\s]{3,30}?号)")
 COURT_ENTITY_RE = re.compile(r"人民法院|(?:铁路运输|知识产权|海事|金融|互联网)法院|[\u4e00-\u9fff]{2,20}法院")
 COURT_ACTIVITY_RE = re.compile(
@@ -537,7 +544,11 @@ def pair_split_court_messages(jobs: dict, state_dir: Path) -> list[tuple[str, st
         hid = int(msg.get("handle_id") or 0)
         text = (msg.get("text") or "").strip()
         urls = extract_urls(text)
-        cases = {"（" + y + "）" + re.sub(r"\s+", "", s) for y, s in COURT_CASE_RE.findall(text)}
+        cases = {
+            c for y, s in COURT_CASE_RE.findall(text)
+            for c in ("（" + y + "）" + re.sub(r"\s+", "", s),)
+            if STANDARD_COURT_CASE_RE.fullmatch(c)
+        }
         sec = _raw_seconds(msg.get("date"))
         if (
             hid > 0
@@ -559,25 +570,32 @@ def pair_split_court_messages(jobs: dict, state_dir: Path) -> list[tuple[str, st
         sec = _raw_seconds(msg.get("date"))
         urls = extract_urls(text)
         delivery_urls = [u for u in urls if parse_zxfw_params(u)]
+        is_bare_delivery_url = (
+            len(urls) == 1
+            and len(delivery_urls) == 1
+            and text.startswith(urls[0])
+            and text[len(urls[0]):].strip(" \t\r\n。，,；;！!？?") == ""
+        )
         if (
             hid <= 0
             or sec is None
-            or not delivery_urls
+            or not is_bare_delivery_url
             or COURT_CASE_RE.search(text)
             or "【" in text
         ):
             continue
-        candidates = [
+        competing = [
             p for p in prefixes
             if p[1] not in used_prefixes
             and p[3] == hid
-            and 0 < rid - p[0] <= 3
             and abs(sec - p[4]) <= 5.0
         ]
-        # Ambiguous concurrent prefixes from the same sender are never auto-merged.
-        if len(candidates) != 1:
+        # Ambiguous concurrent prefixes from the same sender or non-adjacent rowids are never auto-merged.
+        if len(competing) != 1:
             continue
-        _, p_key, p_job, _, _, p_case = candidates[0]
+        p_rid, p_key, p_job, _, p_sec, p_case = competing[0]
+        if rid - p_rid != 1 or not (-0.5 <= sec - p_sec <= 5.0):
+            continue
         used_prefixes.add(p_key)
         job["inherited_case_number"] = p_case
         job["split_prefix_rowid"] = int(p_key)
@@ -1716,7 +1734,7 @@ def main(notice_mode=None, rowids=None) -> int:
         except BlockingIOError:
             return 75 if notice_mode else 0
         if not notice_mode:
-            sms_model_guard.record_loaded(STATE_DIR,"monitor","sms-doc-and-notice-20261130-v4")
+            sms_model_guard.record_loaded(STATE_DIR,"monitor","sms-doc-and-notice-20261130-v5")
         try:
             state = load_state()
         except Exception as exc:

@@ -1,14 +1,14 @@
 {
-  "version": "0.3.1-preview",
-  "validated_at": "2026-11-30T16:14:19+08:00",
+  "version": "0.3.2-preview",
+  "validated_at": "2026-11-30T19:09:15+08:00",
   "scope": "public source preview; isolated tests only",
   "skill_schema": "passed for root and document-workflow skills",
   "relative_document_links": "passed",
   "python_tests": {
     "legacy_downloader": 21,
-    "document_workflow": 221,
+    "document_workflow": 222,
     "runtime_downloaders_and_ledger": 86,
-    "total_passed": 328,
+    "total_passed": 329,
     "failed": 0
   },
   "node_tests": {
