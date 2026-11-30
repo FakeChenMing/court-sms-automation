@@ -106,4 +106,24 @@ class RepairTests(unittest.TestCase):
   folder=m.readable_delivery_folder(datetime.datetime(2026,10,15),'case','key')
   (folder/'.delivery_manifest.json').write_text('{')
   with self.assertRaises(RuntimeError):m.readable_delivery_folder(datetime.datetime(2026,10,15),'case','key')
+ def test_specialized_court_and_split_sms_pairing_anti_crosscase(self):
+  remote_sms='【云庭平台】当事人，（2098）测7101民初18号定于：2098-11-13 09:00远程开庭，庭审码：AB12CD。请访问example.cn/B/test——某铁路运输法院通知'
+  self.assertTrue(m.is_court_message(remote_sms, m.extract_urls(remote_sms)))
+  (self.root/'sms_model_admission.json').write_text(json.dumps({'version':1,'effective_at_utc':'2026-11-23T00:00:00+00:00'}))
+  t0=(datetime.datetime(2026,11,28,10,0,0)-datetime.datetime(2001,1,1)).total_seconds()*1e9
+  jobs={
+   '201':{'status':'pending','message':{'rowid':201,'handle_id':9,'date':t0,'text':'【某区人民法院】请查收（2026）测01民初88号案件中你的送达文书。点击链接查阅：'}},
+   '202':{'status':'pending','message':{'rowid':202,'handle_id':9,'date':t0+1e8,'text':'https://zxfw.court.gov.cn/zxfw/#/pagesAjkj/app/wssd/index?qdbh=q1&sdbh=s1'}},
+  }
+  paired=m.pair_split_court_messages(jobs,self.root)
+  self.assertEqual(paired,[('201','202','（2026）测01民初88号')])
+  self.assertEqual(jobs['202']['inherited_case_number'],'（2026）测01民初88号')
+  self.assertEqual(jobs['201']['status'],'done')
+  # Ambiguous two prefixes from same sender within 5s must NOT merge to prevent cross-case contamination
+  ambig={
+   '301':{'status':'pending','message':{'rowid':301,'handle_id':9,'date':t0,'text':'【某区人民法院】请查收（2026）测01民初1号送达文书。点击链接查阅：'}},
+   '302':{'status':'pending','message':{'rowid':302,'handle_id':9,'date':t0+1e8,'text':'【某区人民法院】请查收（2026）测01民初2号送达文书。点击链接查阅：'}},
+   '303':{'status':'pending','message':{'rowid':303,'handle_id':9,'date':t0+2e8,'text':'https://zxfw.court.gov.cn/zxfw/#/pagesAjkj/app/wssd/index?qdbh=q2&sdbh=s2'}},
+  }
+  self.assertEqual(m.pair_split_court_messages(ambig,self.root),[])
 if __name__=='__main__':unittest.main()

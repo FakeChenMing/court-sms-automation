@@ -20,6 +20,43 @@ CHINA_TZ=timezone(timedelta(hours=8))
 CALENDAR_DB=Path.home()/'Library/Group Containers/group.com.apple.calendar/Calendar.sqlitedb'
 CALENDAR_NAME=os.environ.get('COURT_CALENDAR_NAME','法院工作日历')
 
+def compact_transport_diagnostics(state_dir, keep_recent=200, trigger_threshold=260):
+    """Archive older per-call transport JSONs into an aggregate summary while keeping recent samples."""
+    folder = Path(state_dir) / 'attachment_transport'
+    if not folder.is_dir():
+        return 0
+    files = sorted(folder.glob('diagnostic-*.json'))
+    if len(files) <= trigger_threshold:
+        return 0
+    to_archive = files[:-keep_recent] if keep_recent > 0 else files
+    summary_path = folder / 'archived_summary.json'
+    try:
+        summary = json.loads(summary_path.read_text()) if summary_path.is_file() else {'schema_version': 1, 'total_archived': 0, 'buckets': {}, 'latest_samples': {}}
+    except (OSError, ValueError):
+        summary = {'schema_version': 1, 'total_archived': 0, 'buckets': {}, 'latest_samples': {}}
+    buckets = summary.setdefault('buckets', {})
+    samples = summary.setdefault('latest_samples', {})
+    archived_count = 0
+    for item_path in to_archive:
+        try:
+            payload = json.loads(item_path.read_text())
+            day = str(payload.get('checked_at') or '')[:10] or 'unknown'
+            mode = str(payload.get('mode') or 'unknown')
+            reason = str(payload.get('reason') or 'unknown')
+            code = str(payload.get('result_code') if payload.get('result_code') is not None else 'none')
+            bkey = f'{day}|{mode}|{reason}|{code}'
+            buckets[bkey] = int(buckets.get(bkey, 0)) + 1
+            samples[f'{mode}|{reason}|{code}'] = payload
+            item_path.unlink(missing_ok=True)
+            archived_count += 1
+        except (OSError, ValueError, TypeError):
+            continue
+    summary['total_archived'] = int(summary.get('total_archived', 0)) + archived_count
+    summary['updated_at'] = datetime.now().isoformat()
+    atomic(summary_path, summary)
+    return archived_count
+
+
 def run_attachment_helper(mode,plan_path,timeout=180,*,force_native=False,use_future=False):
     """Launch the signed app normally; open's exit status is not a helper receipt."""
     import subprocess,tempfile
@@ -52,6 +89,8 @@ def run_attachment_helper(mode,plan_path,timeout=180,*,force_native=False,use_fu
         if open_code is not None:value['open_returncode']=open_code
         target=STATE_DIR/'attachment_transport'/('diagnostic-'+datetime.now().strftime('%Y%m%d-%H%M%S-%f')+'.json')
         atomic(target,value)
+        try:compact_transport_diagnostics(STATE_DIR)
+        except Exception:pass
         return str(target)
     with tempfile.TemporaryDirectory(prefix='court-attachment-app-') as temp:
         stdout=Path(temp)/'stdout.json';stderr=Path(temp)/'stderr.log'
@@ -521,6 +560,29 @@ def record_receipts(docid,receipts,receipt_only=False,receipt_group=False,page_d
             data['events'][event['event_key']]=rec
         doc['receipt_events' if receipt_only else 'events']=[x['event_key'] for x in events]
         doc['receipt_review_status' if receipt_only else 'review_status']='attention' if decision.get('unresolved') else 'complete'
+
+def calendar_case_uids(case_number):
+    """Read-only SQLite prefilter for existing case UIDs; None falls back to full JXA scan."""
+    norm_case = re.sub(r'\s+', '', case_number or '').replace('(', '（').replace(')', '）')
+    if not norm_case:
+        return None
+    try:
+        with closing(sqlite3.connect(CALENDAR_DB.resolve().as_uri() + '?mode=ro', uri=True, timeout=2)) as connection:
+            calendars = list(connection.execute('SELECT ROWID FROM Calendar WHERE title=?', (CALENDAR_NAME,)))
+            if len(calendars) != 1:
+                return None
+            rows = list(connection.execute('SELECT UUID, summary, description FROM CalendarItem WHERE calendar_id=?', (calendars[0][0],)))
+        matched = []
+        for uid, title, notes in rows:
+            if not isinstance(uid, str) or not uid:
+                return None
+            combined = re.sub(r'\s+', '', (notes or '') + ' ' + (title or '')).replace('(', '（').replace(')', '）')
+            if norm_case in combined:
+                matched.append(uid)
+        return list(dict.fromkeys(matched))
+    except (sqlite3.Error, OSError, ValueError, TypeError):
+        return None
+
 
 def calendar_marker_snapshot(events):
     """Optional read-only lookup hint. Calendar/JXA remains the writer and verifier."""

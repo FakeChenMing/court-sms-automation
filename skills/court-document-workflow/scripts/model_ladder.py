@@ -19,7 +19,10 @@ def safe_diagnostic(stderr,tier,code):
   reason=d.get('reason')
   if reason not in allowed:continue
   if reason=='insufficient_balance' and code!='MODEL_HTTP_402':continue
-  return {'reason':reason}
+  out={'reason':reason}
+  if d.get('configuration_stage') in ('cli_version_gate','cli_contract_probe'):
+   out['configuration_stage']=d['configuration_stage']
+  return out
  return {}
 
 def normalize_request(request):

@@ -17,7 +17,7 @@ function run(argv) {
        || (kind==='boundary'&&!allDay&&end-start!==60000)
        || !(end>start) || (allDay&&(!p.start.includes('T00:00:00')||end-start!==86400000))
        || (kind==='receipt'&&p.event_key!==p.case_number+'|收到材料|'+p.date)
-       || /https?:\/\/|验证码|提取码|查询码|密码/.test(p.source_line)) throw Error('短信日程缺少有效的原信、日期或事项依据');
+       || /https?:\/\/|验证码|提取码|查询码|密码|庭审码/.test(p.source_line)) throw Error('短信日程缺少有效的原信、日期或事项依据');
     const app=Application('com.apple.iCal'),cal=app.calendars.byName(request.calendar_name||'法院工作日历');
     if(!cal.exists()) throw Error('工作日历不存在');
     const doc='法院材料事项ID：'+p.event_key, sms='法院短信事项ID：'+p.event_key;

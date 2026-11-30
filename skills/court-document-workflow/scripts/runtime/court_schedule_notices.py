@@ -9,7 +9,8 @@ import subprocess
 import time
 from datetime import datetime, timedelta
 
-ACTIVITY = r'进场鉴定|现场鉴定|现场勘验|现场勘查|现场检测|证据交换|庭前会议|听证|调查|调解|询问|开庭|勘验|鉴定'
+ACTIVITY = r'远程开庭|线上开庭|网络开庭|视频开庭|在线开庭|进场鉴定|现场鉴定|现场勘验|现场勘查|现场检测|证据交换|庭前会议|听证|调查|调解|询问|开庭|勘验|鉴定'
+REMOTE_MODE = re.compile(r'^(?:进行|参加|开展)?((?:远程|线上|网络|视频|在线|云庭|云上)(?:开庭|庭审|调解|听证|询问|质证|证据交换))')
 NOTICE_NAME = re.compile(r'通知|告知函|通知函|联系函|安排|传唤')
 STATIC_NAME = re.compile(r'权利义务|风险|举证通知|受理|应诉|交纳|缴费|查控|执行通知|履行|鉴定方案|判决书|裁定书|笔录')
 DATE_TIME = re.compile(
@@ -36,11 +37,10 @@ def plain_text(text, keep_lines=False):
     text = re.sub(r'</t[dh]>\s*<t[dh][^>]*>', '：', text)
     text = re.sub(r'<[^>]+>', '', text)
     text = html.unescape(text).replace('**','').replace('#','')
+    text = re.sub(r'(20\d{2})[-/.](\d{1,2})[-/.](\d{1,2})(?!\d)', r'\1年\2月\3日', text)
     if keep_lines:
-        text = '\n'.join(re.sub(r'\s+', '', line) for line in text.splitlines())
-    else:
-        text = re.sub(r'\s+', '', text)
-    return re.sub(r'(20\d{2})[-/.](\d{1,2})[-/.](\d{1,2})(?!\d)', r'\1年\2月\3日', text)
+        return '\n'.join(re.sub(r'\s+', '', line) for line in text.splitlines())
+    return re.sub(r'\s+', '', text)
 
 def named_candidate(path):
     name = path.stem
@@ -85,6 +85,9 @@ def parse_notice(text, path, case_number, now=None):
     if start<=now:
         return {'status':'past','start':start.isoformat(),'reason':'安排时间已过，不补建'}
     tentative = '拟于' in text and not re.search(r'请[^。；]{0,40}(?:准时到场|准时参加|务必到场)', text)
+    party_application = bool(re.search(r'申请(?:在|于)20\d{2}年', text) and not re.search(r'(?:本院|法院)(?:定于|兹定于|安排于)', text))
+    if party_application:
+        return {'status':'manual','reason':'原文系申请日期而非法院已确定排期，待正式排期确认'}
     if tentative or re.search(r'取消|暂缓|延期|另行通知|时间待定|拟定于|暂定|如[^。；]{0,30}(?:同意|许可|确认|具备)', text):
         return {'status':'manual','reason':'存在取消、变更或不确定表述，需核对最终安排'}
     if not re.search(r'[（(]20\d{2}[）)].+号', case_number or ''):
@@ -99,6 +102,11 @@ def parse_notice(text, path, case_number, now=None):
         venue=COURT_ACTION.match(tail) or NARRATIVE_VENUE.match(tail)
         if venue:venues.append(venue.group(1).strip('，,|：:'))
     venues=set(venues)
+    if not venues:
+        for match in slots:
+            tail=text[match.end():match.end()+60]
+            remote=REMOTE_MODE.match(tail)
+            if remote:venues.add(remote.group(1))
     if len(venues)!=1:
         return {'status':'manual','reason':'地点缺失或存在多个地点，需人工核对'}
     venue=next(iter(venues))

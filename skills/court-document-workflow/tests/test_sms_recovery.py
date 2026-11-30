@@ -58,6 +58,7 @@ class SMSRecovery(unittest.TestCase):
         trace=[dict(service='codex-cli',model='gpt-6.1-sol',reasoning_effort='max')]
         self.write('model-step-0.json',response)
         self.write('model-runtime.json',trace)
+        self.write('error.json',{'message':'原句冲突不符'})
         guard.finish(self.root,[self.doc],['a'],[],run_dir=self.run)
         self.assertEqual(guard.claim(self.root,[self.doc],['a']),[])
         guard.request_recovery(self.root,self.doc,'saved_response')
@@ -102,18 +103,24 @@ class SMSRecovery(unittest.TestCase):
             record['retry_at']=self.now.isoformat();guard.atomic(self.state,state)
         for unknown in ('MODEL_GPT_TIMEOUT','MODEL_GPT_BAD_RESPONSE','MODEL_GPT_TRANSPORT'):
             self.write('error.json',dict(message='全部可用审查服务失败，保留待处理：codex-cli:'+unknown))
-            self.assertEqual(guard.failure_detail(self.root,self.doc,{},self.run)[0],'manual')
+            self.assertEqual(guard.failure_detail(self.root,self.doc,{},self.run)[0],'unknown_acceptance')
+        # Unknown remote acceptance without saved reply stays held (never re-sends full text blindly).
+        state=guard.read_json(self.state);state['claims'].clear();guard.atomic(self.state,state)
+        self.write('error.json',dict(message='全部可用审查服务失败，保留待处理：codex-cli:MODEL_GPT_TIMEOUT'))
+        self.assertEqual(guard.claim(self.root,[self.doc],['a']),['a'])
+        guard.finish(self.root,[self.doc],['a'],[],run_dir=self.run)
+        self.assertEqual(guard.read_json(self.state)['claims'][guard.identity(self.doc)]['status'],'held')
         self.write('error.json',dict(message='SMS_MODEL_CONSENT_REQUIRED：未获授权'))
         self.assertEqual(guard.failure_detail(self.root,self.doc,{},self.run)[0],'consent')
 
-    def test_transient_ocr_failures_stop_after_three_attempts(self):
+    def test_transient_ocr_failures_stop_after_bounded_attempts(self):
         self.write('ocr-unavailable.json',[dict(id='a',reason='本地 PaddleOCR 执行失败')])
-        for index in range(3):
+        for index in range(6):
             self.assertEqual(guard.claim(self.root,[self.doc],['a']),['a'])
             guard.finish(self.root,[self.doc],['a'],[],run_dir=self.run)
             state=guard.read_json(self.state);record=state['claims'][guard.identity(self.doc)]
-            self.assertEqual(record['status'],'retry' if index<2 else 'held')
-            if index<2:
+            self.assertEqual(record['status'],'retry' if index<5 else 'held')
+            if index<5:
                 record['retry_at']=self.now.isoformat();guard.atomic(self.state,state)
 
     def test_explicit_fresh_evidence_is_scoped_to_the_target(self):

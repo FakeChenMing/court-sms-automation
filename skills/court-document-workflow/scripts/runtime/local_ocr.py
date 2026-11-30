@@ -24,7 +24,53 @@ PADDLE_ENGINE = 'PaddleOCR/PP-OCRv6_medium'
 MINERU_ENGINE = 'MinerU/pipeline'
 LOCAL_ENGINES = (PADDLE_ENGINE, MINERU_ENGINE)
 CRITICAL = re.compile(r'\d[\d,.，]*\s*(?:年|月|日|时|元|%|号)|[A-Z0-9]{6,}|签收|签名|签字|盖章|印章|手写|落款')
+SENSITIVE_OCR_TOKEN = re.compile(
+    r'[0-9〇零一二三四五六七八九十百千万年月日时分点元角分号第期不未无免非另'
+    r'原告被告上诉申请执行被传唤法庭处所地点提交缴纳交纳预交异议届满截止送达签收冻结查封勘验鉴定]'
+)
 save = md.atomic
+
+
+def _poly_bbox(polys, index):
+    if not isinstance(polys, list) or index >= len(polys):
+        return None
+    pts = polys[index]
+    try:
+        if isinstance(pts, list) and len(pts) == 4 and all(isinstance(v, (int, float)) for v in pts):
+            return [round(float(v), 1) for v in pts]
+        xs = [float(p[0]) for p in pts]
+        ys = [float(p[1]) for p in pts]
+        return [round(min(xs), 1), round(min(ys), 1), round(max(xs), 1), round(max(ys), 1)]
+    except (TypeError, ValueError, IndexError, KeyError):
+        return None
+
+
+def analyze_ocr_lines(lines, scores, polys=None):
+    """Record low-score lines with regions; separate tiny non-semantic seal/edge noise from substantive text."""
+    low_lines = []
+    high_scores = []
+    for idx, (line, score) in enumerate(zip(lines, scores)):
+        if score < 0.75:
+            low_lines.append({
+                'line_index': idx + 1,
+                'text': line,
+                'score': round(float(score), 4),
+                'bbox': _poly_bbox(polys, idx),
+            })
+        else:
+            high_scores.append(float(score))
+    if not low_lines:
+        return False, []
+    cleaned_lengths = [len(re.sub(r'[\s\W_]+', '', item['text'])) for item in low_lines]
+    benign_noise = (
+        len(low_lines) <= 2
+        and len(high_scores) >= 3
+        and min(high_scores) >= 0.82
+        and all(length <= 2 and not SENSITIVE_OCR_TOKEN.search(item['text']) for item, length in zip(low_lines, cleaned_lengths))
+    )
+    for item in low_lines:
+        item['classification'] = 'benign_edge_or_seal_fragment' if benign_noise else 'substantive_uncertain'
+    return (not benign_noise), low_lines
 
 def complete_layer(page,text):
     if not text.strip() or re.search(r'[\ufffd\x00-\x08\ue000-\uf8ff]',text):
@@ -76,13 +122,18 @@ def paddle(page, directory, *, with_scores=False):
     data = json.loads(results[0].read_text())
     lines = data['rec_texts']
     scores = data.get('rec_scores', [])
+    polys = data.get('rec_polys') or data.get('dt_polys') or data.get('rec_boxes') or []
     if not isinstance(lines, list) or not all(isinstance(line, str) for line in lines):
         raise ValueError('本地 PaddleOCR 返回格式不正确')
+    if len(scores) == len(lines) and all(type(s) in (int, float) and 0 <= s <= 1 for s in scores):
+        anomaly, low_details = analyze_ocr_lines(lines, scores, polys)
+    else:
+        anomaly, low_details = any(score < 0.75 for score in scores), []
     if with_scores:
         if len(scores) != len(lines) or any(type(s) not in (int, float) or not 0 <= s <= 1 for s in scores):
             raise ValueError('本地 PaddleOCR 缺少可信的逐行分数')
-        return lines, scores
-    return '\n'.join(lines).strip(), any(score < 0.75 for score in scores)
+        return lines, scores, anomaly, low_details
+    return '\n'.join(lines).strip(), anomaly, low_details
 
 
 def mineru(page, directory):
@@ -102,7 +153,7 @@ def mineru(page, directory):
                   markdown[0].read_text(), flags=re.I).strip()
 
 
-def recognize_page(page, structured=False, *, line_evidence=None):
+def recognize_page(page, structured=False, *, line_evidence=None, diagnostics=None):
     lock_path = Path(tempfile.gettempdir()) / f'court-local-ocr-{os.getuid()}.lock'
     with lock_path.open('a') as lock, tempfile.TemporaryDirectory(prefix='local-ocr-') as root:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -117,12 +168,13 @@ def recognize_page(page, structured=False, *, line_evidence=None):
         paddle_output = directory / 'paddle'
         paddle_output.mkdir()
         if line_evidence is None:
-            text, low_confidence = paddle(page, paddle_output)
+            text, low_confidence, low_details = paddle(page, paddle_output)
         else:
-            lines, scores = paddle(page, paddle_output, with_scores=True)
+            lines, scores, low_confidence, low_details = paddle(page, paddle_output, with_scores=True)
             line_evidence.extend(zip(lines, scores))
             text = '\n'.join(lines).strip()
-            low_confidence = any(score < 0.75 for score in scores)
+        if diagnostics is not None and low_details:
+            diagnostics['low_score_lines'] = low_details
         if not text:
             raise ValueError(f'第 {page.number + 1} 页本地 OCR 返回空正文，待核对原件')
         return text, PADDLE_ENGINE, low_confidence or len(text.strip()) < 8

@@ -54,6 +54,22 @@ function run(argv) {
  }
  function read(e){const p=propertyCache.get(e)||e.properties();propertyCache.delete(e);return {uid:p.uid,title:p.summary,start_utc:p.startDate.toISOString(),end_utc:p.endDate.toISOString(),location:p.location||'',notes:p.description||'',all_day:p.alldayEvent};}
  function readColumns(){
+  if(data.direct_by_uid&&Array.isArray(data.uids)){
+   if(!data.uids.length)return [];
+   if(data.uids.length<=25){
+    const from=data.from?new Date(data.from).valueOf():null,to=data.to?new Date(data.to).valueOf():null;
+    const direct=[];let complete=true;
+    for(const uid of data.uids){
+     const found=byUid(uid);
+     if(found.length!==1){complete=false;break;}
+     const item=read(found[0]),startMs=new Date(item.start_utc).valueOf();
+     if(from!==null&&to!==null&&(startMs<from||startMs>=to))continue;
+     if(data.case_number&&!norm((item.notes||'')+' '+(item.title||'')).includes(norm(data.case_number)))continue;
+     direct.push(item);
+    }
+    if(complete)return direct;
+   }
+  }
   // Seven collection requests, rather than seven Apple Events per calendar row.
   // Filter locally so an event exactly at the requested range start is included.
   const events=cal.events,cols={uid:events.uid(),title:events.summary(),start:events.startDate(),end:events.endDate(),location:events.location(),notes:events.description(),all_day:events.alldayEvent()};

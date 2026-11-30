@@ -181,9 +181,12 @@ def failure_detail(state_dir, doc, record, run_dir=None):
     if message.startswith('SMS_MODEL_CONSENT_REQUIRED'):
         return 'consent', message, run
     # These codes prove that the request was refused or failed before submission.
-    # Timeouts, bad replies and generic transport errors can follow acceptance.
+    # Timeouts, bad replies and generic transport errors have unknown remote acceptance
+    # unless model-step-0.json was saved; never re-transmit full text automatically.
     if re.search(r'\b(?:MODEL_GPT_(?:CONFIG|RUNTIME|AUTH|QUOTA|RATE_LIMIT)|MODEL_HTTP_(?:401|402|403|429))\b', message):
         return 'model', message, run
+    if re.search(r'\bMODEL_GPT_(?:TIMEOUT|BAD_RESPONSE|TRANSPORT)\b', message):
+        return 'unknown_acceptance', message, run
     return 'manual', message, run
 
 
@@ -302,10 +305,15 @@ def finish(state_dir, docs, selected, completed_ids, run_dir=None):
                         pass
                 record.update(status='retry', retry_at=retry_at.isoformat())
                 continue
-            transient = mode == 'calendar' or (
+            # Unknown remote acceptance (timeout/transport without saved reply) stays held
+            # so full case text is never re-sent blindly. Zero-export local stages retry safely.
+            saved_transient = (
+                mode == 'saved_response' and not re.search(r'冲突|不符|不一致|不在本批|未逐份覆盖', issue)
+            )
+            transient = mode == 'calendar' or saved_transient or (
                 mode == 'ocr' and any(word in issue for word in ('Resource deadlock', '批量OCR', '执行失败', 'AWAITING_RESULT')))
-            if transient and record.get('attempts', 1) < 3:
-                delay = timedelta(minutes=5 * 2 ** (max(1, record.get('attempts', 1)) - 1))
+            if transient and record.get('attempts', 1) < 6:
+                delay = timedelta(minutes=min(90, 5 * 2 ** (max(1, record.get('attempts', 1)) - 1)))
                 record.update(status='retry', retry_at=(now + delay).isoformat())
         atomic(path, state)
 
@@ -401,7 +409,7 @@ def report_status(state_dir, data, pending):
     counts = Counter()
     ocr = Counter()
     review = Counter()
-    labels = {'model':'模型服务', 'ocr':'OCR', 'saved_response':'已取得模型结果，待校验',
+    labels = {'model':'模型服务', 'unknown_acceptance':'模型受理结果待核实（防重复外送）', 'ocr':'OCR', 'saved_response':'已取得模型结果，待校验',
               'calendar':'日历回读', 'consent':'短信文字外送授权', 'evidence':'补充凭据复核', 'manual':'结果待核实'}
     for doc in data.get('documents', {}).values():
         if not within_policy(state, doc):

@@ -121,6 +121,28 @@ def export_payload(payload):
     return wire, replacements
 
 
+CORRUPTED_PLACEHOLDER = re.compile(r'【隐[0-9a-fA-F-]*|(?<!【)隐[0-9a-f]{8}-\d+】?')
+
+
+class PlaceholderDamagedError(ValueError):
+    """Raised when a model response truncates or mutates a redaction token."""
+
+
+def verify_restored_placeholders(restored):
+    def scan(item):
+        if isinstance(item, str):
+            if CORRUPTED_PLACEHOLDER.search(item):
+                raise PlaceholderDamagedError('SMS_MODEL_PLACEHOLDER_DAMAGED：模型输出损坏了脱敏占位符，禁止猜测补全')
+        elif isinstance(item, list):
+            for v in item:
+                scan(v)
+        elif isinstance(item, dict):
+            for v in item.values():
+                scan(v)
+    scan(restored)
+    return restored
+
+
 def restore(value, replacements):
     """Reconstruct exact original quotes/IDs only on the local validation path."""
     tokens = re.compile('|'.join(re.escape(k) for k in replacements)) if replacements else None
@@ -132,7 +154,7 @@ def restore(value, replacements):
         if isinstance(item, dict):
             return {k: visit(v) for k, v in item.items()}
         return item
-    return visit(value)
+    return verify_restored_placeholders(visit(value))
 
 
 def main():

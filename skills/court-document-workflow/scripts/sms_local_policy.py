@@ -128,12 +128,21 @@ def prepare(doc,state,allow_new=True):
                         raise ValueError(f'SMS_LOCAL_OCR_AWAITING_RESULT page={number}')
                     native = page.get_text(sort=True).strip()
                     lines = []
+                    ocr_diag = {}
                     if len(native) >= 8 and complete_layer(page, native):
                         text, engine, anomaly = native, NATIVE_ENGINE, False
                     else:
-                        text, engine, anomaly = recognize_page(page, line_evidence=lines if number == 1 else None)
+                        try:
+                            text, engine, anomaly = recognize_page(
+                                page, line_evidence=lines if number == 1 else None, diagnostics=ocr_diag
+                            )
+                        except TypeError:
+                            text, engine, anomaly = recognize_page(page, line_evidence=lines if number == 1 else None)
                     row = dict(page=number, text=text, engine=engine, source_sha256=sha, ocr_anomaly=anomaly)
+                    if ocr_diag.get('low_score_lines'):
+                        row['low_score_lines'] = ocr_diag['low_score_lines']
                     if anomaly:
+                        save(cache / f'sms-local-anomaly-page-{number}.json', json.dumps(row, ensure_ascii=False))
                         if number == 1 and lines:
                             # A reliable heading can prove receipt even when body lines are unclear.
                             partial = dict(row, text='', heading_lines=lines[:8])

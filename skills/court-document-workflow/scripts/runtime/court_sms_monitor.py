@@ -57,6 +57,15 @@ OCR_CACHE_VERSION = "mineru-pipeline-v1"
 USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) CourtSMSMonitor/1.0"
 
 COURT_CASE_RE = re.compile(r"[（(]\s*(20\d{2})\s*[）)]\s*([\u4e00-\u9fffA-Za-z0-9\s]{3,30}?号)")
+ORIGIN_CASE_RE = re.compile(r"原案案号[：:]?\s*[（(]\s*(20\d{2})\s*[）)]\s*([\u4e00-\u9fffA-Za-z0-9\s]{3,30}?号)")
+COURT_ENTITY_RE = re.compile(r"人民法院|(?:铁路运输|知识产权|海事|金融|互联网)法院|[\u4e00-\u9fff]{2,20}法院")
+COURT_ACTIVITY_RE = re.compile(
+    r"送达|传票|开庭|庭审|调解|证据交换|质证|调查|询问|听证|举证|鉴定|勘验|"
+    r"冻结|查封|扣押|保全|续冻|续封|执行|裁定|判决|立案|受理|上诉|异议|缴费|交纳|预交|诉讼费|12368"
+)
+SPLIT_TRAILER_RE = re.compile(
+    r"(?:点击(?:下方)?链接(?:进行)?(?:查阅|查看)|文书详见[：:。]*\s*点击链接查阅|文书详见|链接(?:为|如下)|请点击|查阅|查看|详见)[：:]?$"
+)
 URL_RE = re.compile(r"https?://[^\s<>\"'，。；、（）【】]+")
 SUMMONS_TIME_RE = re.compile(
     r"应到时间\s*(20\d{2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*"
@@ -423,6 +432,21 @@ def fetch_new_messages(last_rowid: int) -> list[dict]:
     uri = f"file:{CHAT_DB}?mode=ro"
     connection = sqlite3.connect(uri, uri=True, timeout=10)
     try:
+        cols = {row[1] for row in connection.execute("PRAGMA table_info(message)").fetchall()}
+        if "handle_id" in cols:
+            rows = connection.execute(
+                """
+                SELECT ROWID, text, attributedBody, date, COALESCE(handle_id, 0)
+                FROM message
+                WHERE ROWID > ? AND is_from_me = 0
+                ORDER BY ROWID ASC
+                """,
+                (last_rowid,),
+            ).fetchall()
+            return [
+                {"rowid": rowid, "text": decode_message_text(text, body), "date": date, "handle_id": int(hid or 0)}
+                for rowid, text, body, date, hid in rows
+            ]
         rows = connection.execute(
             """
             SELECT ROWID, text, attributedBody, date
@@ -435,7 +459,7 @@ def fetch_new_messages(last_rowid: int) -> list[dict]:
     finally:
         connection.close()
     return [
-        {"rowid": rowid, "text": decode_message_text(text, body), "date": date}
+        {"rowid": rowid, "text": decode_message_text(text, body), "date": date, "handle_id": 0}
         for rowid, text, body, date in rows
     ]
 
@@ -456,6 +480,10 @@ def extract_urls(text: str) -> list[str]:
 
 
 def normalize_case_number(text: str) -> str | None:
+    origin = ORIGIN_CASE_RE.search(text)
+    if origin and re.search(r"委鉴|评估|执保|财保", text):
+        suffix = re.sub(r"\s+", "", origin.group(2))
+        return f"（{origin.group(1)}）{suffix}"
     match = COURT_CASE_RE.search(text)
     if not match:
         return None
@@ -464,7 +492,6 @@ def normalize_case_number(text: str) -> str | None:
 
 
 def is_court_message(text: str, urls: list[str]) -> bool:
-    lowered = text.lower()
     trusted_url = any(
         urlparse(url).hostname and (
             (urlparse(url).hostname == "court.gov.cn" or urlparse(url).hostname.endswith(".court.gov.cn"))
@@ -472,7 +499,93 @@ def is_court_message(text: str, urls: list[str]) -> bool:
         )
         for url in urls
     )
-    return trusted_url or ("法院" in text and bool(urls)) or "人民法院" in text or "送达文书" in text
+    structured_court_notice = bool(
+        COURT_CASE_RE.search(text)
+        and COURT_ENTITY_RE.search(text)
+        and COURT_ACTIVITY_RE.search(text)
+    )
+    return (
+        trusted_url
+        or ("法院" in text and bool(urls))
+        or "人民法院" in text
+        or "送达文书" in text
+        or structured_court_notice
+    )
+
+
+def _raw_seconds(raw_date) -> float | None:
+    if type(raw_date) not in (int, float) or raw_date <= 0:
+        return None
+    sec = float(raw_date)
+    return sec / 1_000_000_000 if sec > 10_000_000_000 else sec
+
+
+def pair_split_court_messages(jobs: dict, state_dir: Path) -> list[tuple[str, str, str]]:
+    """Pair carrier-split court delivery SMS only when sender, order, timing, trailer and URL all uniquely match."""
+    ordered = sorted(
+        (
+            (int(k), k, v)
+            for k, v in jobs.items()
+            if v.get("status") == "pending"
+            and sms_model_guard.message_after_cutoff(state_dir, v.get("message", {}).get("date"))
+        ),
+        key=lambda item: item[0],
+    )
+    prefixes = []
+    for rid, key, job in ordered:
+        msg = job.get("message", {})
+        hid = int(msg.get("handle_id") or 0)
+        text = (msg.get("text") or "").strip()
+        urls = extract_urls(text)
+        cases = {"（" + y + "）" + re.sub(r"\s+", "", s) for y, s in COURT_CASE_RE.findall(text)}
+        sec = _raw_seconds(msg.get("date"))
+        if (
+            hid > 0
+            and sec is not None
+            and not urls
+            and len(cases) == 1
+            and is_court_message(text, [])
+            and SPLIT_TRAILER_RE.search(text)
+        ):
+            prefixes.append((rid, key, job, hid, sec, next(iter(cases))))
+    paired = []
+    used_prefixes = set()
+    for rid, key, job in ordered:
+        if key in used_prefixes or job.get("inherited_case_number"):
+            continue
+        msg = job.get("message", {})
+        hid = int(msg.get("handle_id") or 0)
+        text = (msg.get("text") or "").strip()
+        sec = _raw_seconds(msg.get("date"))
+        urls = extract_urls(text)
+        delivery_urls = [u for u in urls if parse_zxfw_params(u)]
+        if (
+            hid <= 0
+            or sec is None
+            or not delivery_urls
+            or COURT_CASE_RE.search(text)
+            or "【" in text
+        ):
+            continue
+        candidates = [
+            p for p in prefixes
+            if p[1] not in used_prefixes
+            and p[3] == hid
+            and 0 < rid - p[0] <= 3
+            and abs(sec - p[4]) <= 5.0
+        ]
+        # Ambiguous concurrent prefixes from the same sender are never auto-merged.
+        if len(candidates) != 1:
+            continue
+        _, p_key, p_job, _, _, p_case = candidates[0]
+        used_prefixes.add(p_key)
+        job["inherited_case_number"] = p_case
+        job["split_prefix_rowid"] = int(p_key)
+        p_job["split_merged_into"] = rid
+        p_job["status"] = "done"
+        p_job["completed_at"] = datetime.now().isoformat(timespec="seconds")
+        paired.append((p_key, key, p_case))
+    return paired
 
 
 def sanitize_filename(name: str) -> str:
@@ -652,6 +765,16 @@ def handle_zxfw_delivery(
     )
     if response.get("code") != 200 or not isinstance(response.get("data"), list):
         raise RuntimeError(f"法院接口未返回材料清单：{response.get('msg', '未知错误')}")
+    if not case_number:
+        api_cases = {
+            normalize_case_number(str(item.get(field) or ""))
+            for item in response["data"]
+            if isinstance(item, dict)
+            for field in ("c_ah", "ah", "ajbh_ah")
+        }
+        api_cases.discard(None)
+        if len(api_cases) == 1:
+            case_number = next(iter(api_cases))
     delivery_key = hashlib.sha256((params["qdbh"] + "|" + params["sdbh"]).encode()).hexdigest()[:20]
     case_folder = readable_delivery_folder(received_at, case_number, delivery_key)
     folder_name = case_folder.parent.name
@@ -1431,13 +1554,13 @@ def retry_pending_reminders(state: dict) -> None:
     state["pending_reminders"] = remaining
 
 
-def process_message(message: dict, state: dict) -> None:
+def process_message(message: dict, state: dict, inherited_case: str | None = None) -> None:
     text = message["text"]
     all_urls = extract_urls(text)
     if not is_court_message(text, all_urls):
         return
     urls = select_delivery_urls(all_urls)
-    case_number = normalize_case_number(text)
+    case_number = normalize_case_number(text) or inherited_case
     report_case_number = case_number
     received_at = message_received_at(message.get("date"))
     processed_at = datetime.now()
@@ -1593,7 +1716,7 @@ def main(notice_mode=None, rowids=None) -> int:
         except BlockingIOError:
             return 75 if notice_mode else 0
         if not notice_mode:
-            sms_model_guard.record_loaded(STATE_DIR,"monitor","sms-doc-and-notice-20261127-v2")
+            sms_model_guard.record_loaded(STATE_DIR,"monitor","sms-doc-and-notice-20261130-v4")
         try:
             state = load_state()
         except Exception as exc:
@@ -1625,6 +1748,10 @@ def main(notice_mode=None, rowids=None) -> int:
                 jobs.setdefault(str(message["rowid"]), {"message": message, "status": "pending", "attempts": 0, "received_at": received_at.isoformat(), "next_retry_at": ""})
             state["last_rowid"] = message["rowid"]
         state["last_scan_at"] = datetime.now().isoformat(timespec="seconds")
+        paired = pair_split_court_messages(jobs, STATE_DIR)
+        for p_key, u_key, p_case in paired:
+            state.get("manual_messages", {}).pop(p_key, None)
+            LOGGER.info("已精确关联分段送达短信 prefix_rowid=%s url_rowid=%s case=%s", p_key, u_key, p_case)
         save_state(state)
         # The source queue is durable even if downloading a PDF subsequently fails or hangs.
         run_scheduled_sms_notices(state)
@@ -1640,7 +1767,7 @@ def main(notice_mode=None, rowids=None) -> int:
                 break
             attempted += 1
             try:
-                process_message(job["message"], state)
+                process_message(job["message"], state, inherited_case=job.get("inherited_case_number"))
                 job["status"] = "manual" if key in state.get("manual_messages", {}) else "done"
                 job["completed_at"] = datetime.now().isoformat(timespec="seconds")
             except Exception as exc:

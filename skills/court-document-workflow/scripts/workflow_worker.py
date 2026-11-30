@@ -150,9 +150,15 @@ def parse_response(response):
 
 def calendar_read(case):
  start='2026-01-01T00:00:00+08:00';end=(datetime.now(TZ)+timedelta(days=3650)).isoformat()
+ prefiltered=ledger.calendar_case_uids(case) if hasattr(ledger,'calendar_case_uids') else None
+ if prefiltered==[]:
+  return []
+ req={'mode':'read','from':start,'to':end,'case_number':case,'calendar_name':ledger.CALENDAR_NAME}
+ if isinstance(prefiltered,list):
+  req.update(uids=prefiltered,direct_by_uid=True)
  with tempfile.TemporaryDirectory() as temp:
-  p=Path(temp)/'read.json';p.write_text(json.dumps({'mode':'read','from':start,'to':end,'case_number':case,'calendar_name':ledger.CALENDAR_NAME}))
-  r=subprocess.run(['/usr/bin/osascript','-l','JavaScript',str(ledger.Path(__file__).parent if False else Path(ledger.__file__).with_name('court_review_calendar.js')),str(p)],capture_output=True,text=True,timeout=180)
+  p=Path(temp)/'read.json';p.write_text(json.dumps(req))
+  r=subprocess.run(['/usr/bin/osascript','-l','JavaScript',str(Path(ledger.__file__).with_name('court_review_calendar.js')),str(p)],capture_output=True,text=True,timeout=180)
   if r.returncode:raise RuntimeError('读取现有日历失败：'+r.stderr[-350:])
   return json.loads(r.stdout)
 
@@ -423,12 +429,23 @@ async def review_sms_calendar(case,documents,targets,existing,out):
  atomic(out/'progress.json',{'stage':'sms_local_calendar_extraction','updated_at':datetime.now(TZ).isoformat()})
  cached=sms_guard.saved_response(STATE,documents,targets)
  if cached is None:
-  from sms_model_input import permitted_documents,export_payload,restore
+  from sms_model_input import permitted_documents,export_payload,restore,PlaceholderDamagedError
   export_docs=permitted_documents(STATE,documents,targets)
   wire,replacements=export_payload({**payload,'documents':export_docs})
   system+='\n输入中的【隐…】为不同本地标识或受保护字段，返回材料标识、案号、引用等字段时逐字保留对应标记。'
-  response=await asyncio.to_thread(model,{'system':system,'messages':[{'role':'user','content':json.dumps(wire,ensure_ascii=False)}],'tools':[]})
-  raw=restore(parse_response(response),replacements)
+  messages=[{'role':'user','content':json.dumps(wire,ensure_ascii=False)}]
+  for attempt in range(2):
+   response=await asyncio.to_thread(model,{'system':system,'messages':messages,'tools':[]})
+   try:
+    raw=restore(parse_response(response),replacements)
+    break
+   except PlaceholderDamagedError as exc:
+    atomic(out/'placeholder-damage.json',{'attempt':attempt+1,'issue':str(exc)})
+    if attempt>=1:raise
+    messages.extend([
+     {'role':'assistant','content':response['content']},
+     {'role':'user','content':'上一轮返回损坏了【隐…】占位符标记。请输出完整修正版JSON，逐字原样保留输入中的【隐…】标记，严禁截断、拆分或猜测。'}
+    ])
   # Store both the actual wire response and the exact-source view together.
   response={**response,'sms_wire_content':response['content'],
             'content':[{'type':'text','text':json.dumps(raw,ensure_ascii=False)}]}
@@ -996,17 +1013,22 @@ def _sync_retry_interval(receipt):
  failures=max(0,int(receipt.get('attachment_sync_failure_count',0)))
  return min(6*3600,60*(2**min(9,max(0,failures-1))))
 
-async def refresh_pending_attachment_sync(raw,preview=False,limit=10):
- """Inspect pending uploads and dispatch individually authorized prospective repairs."""
+async def refresh_pending_attachment_sync(raw,preview=False,limit=10,time_budget=15.0):
+ """Inspect pending uploads within a bounded wall-clock budget so new cases are not starved."""
  if preview:return raw
  now=time.time()
+ started=time.monotonic()
  eligible=lambda r: r.get('verified') is True and (r.get('sync_pending') is True or r.get('upload_repair_readback_pending') is True) and not r.get('merged_into') and not r.get('calendar_removed_by_receipt_merge')
  candidates=sorted(((key,r) for key,r in raw.get('events',{}).items() if eligible(r) and now-_sync_checked_at(r)>=_sync_retry_interval(r)),key=lambda item:_sync_checked_at(item[1]))[:limit]
- for key,old in candidates:
+ attempted_any=False
+ for index,(key,old) in enumerate(candidates):
+  if index>0 and time_budget and (time.monotonic()-started)>=time_budget:
+   break
   with ledger.transaction() as state:
    current=state.get('events',{}).get(key,{})
    if not eligible(current) or current.get('uid')!=old.get('uid') or now-_sync_checked_at(current)<_sync_retry_interval(current):continue
    current['attachment_sync_last_attempt_at']=now
+   attempted_any=True
   try:
    await asyncio.to_thread(ledger.refresh_attachment_sync,key)
    from attachment_upload_recovery import advance
@@ -1031,7 +1053,7 @@ async def refresh_pending_attachment_sync(raw,preview=False,limit=10):
      current['attachment_sync_failure_count']=current.get('attachment_sync_failure_count',0)+1
      current['attachment_sync_last_error']={'type':type(error).__name__,'checked_at':now,'message':'附件只读重查未通过，保留待核'}
    logging.warning('attachment_sync=inspection_pending error=%s',type(error).__name__)
- return json.loads(ledger.LEDGER.read_text()) if candidates else raw
+ return json.loads(ledger.LEDGER.read_text()) if attempted_any else raw
 
 def read_back_completed_event(event,saved):
  """Read an exact, completed item's local evidence without reserving the calendar writer."""
@@ -1119,6 +1141,79 @@ def run_reviewed_request(document_id):
   resume_reviewed_calendar(document_id)
 
 
+CASE_EXTRACT_RE=re.compile(r'[（(]\s*(20\d{2})\s*[）)]\s*([\u3400-\u9fffA-Za-z0-9\s]{3,30}?号)')
+AUX_CASE_EXTRACT_RE=re.compile(r'委鉴|评估')
+
+
+def _extract_first_page_cases(doc):
+ """Read reliable native text or local first-page OCR to find candidate case numbers without external calls."""
+ source=next((Path(p) for p in doc.get('paths',[]) if Path(p).is_file() and ledger.digest(p)==doc.get('sha256')),None)
+ if source is None:return set(),''
+ try:
+  with pymupdf.open(source) as pdf:
+   if len(pdf)<1:return set(),''
+   page=pdf[0]
+   text=page.get_text(sort=True).strip()
+   if len(text)<8:
+    from local_ocr import complete_layer,recognize_page
+    if not complete_layer(page,text):
+     text,_,anomaly=recognize_page(page)
+     if anomaly:return set(),''
+ except Exception:
+  return set(),''
+ found=set();quotes={}
+ for m in CASE_EXTRACT_RE.finditer(text):
+  c=ledger.canonical_case('（'+m.group(1)+'）'+re.sub(r'\s+','',m.group(2)))
+  if c and not AUX_CASE_EXTRACT_RE.search(c):
+   found.add(c)
+   quotes.setdefault(c,m.group(0).strip())
+ return found,quotes.get(next(iter(found)),'') if len(found)==1 else ''
+
+
+async def resolve_unassigned_documents(raw,sms_only=False,preview=False):
+ """Assign empty-case documents only when batch provenance and first-page case number are unambiguous."""
+ if preview:return raw
+ adm=sms_guard.read_json(STATE/'sms_model_admission.json',{})
+ unassigned=[d for d in raw.get('documents',{}).values() if not d.get('case_number') and d.get('review_status')=='pending']
+ if not unassigned:return raw
+ batches=defaultdict(list)
+ for d in unassigned:
+  if sms_only and not sms_guard.within_policy(adm,d):continue
+  rowids=sorted({x.get('source_rowid') for x in d.get('deliveries',[]) if isinstance(x.get('source_rowid'),int) and x['source_rowid']>0})
+  bkey=('sms_rowid',rowids[0]) if len(rowids)==1 else ('folder',str(Path((d.get('paths') or [''])[0]).parent))
+  batches[bkey].append(d)
+ if not batches:return raw
+ updated=False
+ for bkey,members in batches.items():
+  batch_cases=set();evidence={}
+  ambiguous=False
+  for d in members:
+   cases,quote=await asyncio.to_thread(_extract_first_page_cases,d)
+   if len(cases)>1:ambiguous=True;break
+   if len(cases)==1:
+    c=next(iter(cases));batch_cases.add(c)
+    evidence.setdefault(c,{'source_doc':d['id'],'source_sha256':d['sha256'],'source_page':1,'source_quote':quote})
+  with ledger.transaction() as state:
+   if not ambiguous and len(batch_cases)==1:
+    resolved=next(iter(batch_cases));proof=evidence[resolved]
+    for d in members:
+     saved=state['documents'].get(d['id'])
+     if saved and not saved.get('case_number'):
+      saved['case_number']=resolved
+      saved['case_resolution_evidence']={**proof,'batch_key':list(bkey),'resolved_at':datetime.now(TZ).isoformat()}
+      saved.pop('unassigned_issue',None)
+      updated=True
+    ctx=state.setdefault('cases',{}).setdefault(resolved,{'revision':0})
+    ctx['revision']=ctx.get('revision',0)+1
+   else:
+    reason='同批原件出现多个不同案号，停止自动归案' if (ambiguous or len(batch_cases)>1) else '原件首页未能唯一识别标准案号，待核实归案'
+    for d in members:
+     saved=state['documents'].get(d['id'])
+     if saved and not saved.get('case_number') and saved.get('unassigned_issue')!=reason:
+      saved['unassigned_issue']=reason;updated=True
+ return json.loads(ledger.LEDGER.read_text()) if updated else raw
+
+
 async def run(max_cases=8,preview=False,selected=None,sms_only=False,recover_document=None,recovery_mode=None,evidence_document=None,resume_document=None):
  if resume_document:return run_reviewed_request(resume_document)
  STATE.mkdir(parents=True,exist_ok=True)
@@ -1128,7 +1223,7 @@ async def run(max_cases=8,preview=False,selected=None,sms_only=False,recover_doc
   except BlockingIOError:
    if recover_document:raise RuntimeError('文书工作流正在运行，请稍后恢复指定文书')
    return
-  sms_guard.record_loaded(STATE,'worker','sms-calendar-independent-items-20261127-v5')
+  sms_guard.record_loaded(STATE,'worker','sms-calendar-independent-items-20261130-v7')
   raw=json.loads(ledger.LEDGER.read_text());groups=defaultdict(list)
   if recover_document:
    if not sms_only or preview or not recovery_mode:raise ValueError('定点恢复须指定短信模式、文书标识及恢复阶段')
@@ -1141,6 +1236,7 @@ async def run(max_cases=8,preview=False,selected=None,sms_only=False,recover_doc
    support=raw['documents'].get(evidence_document) if evidence_document else None
    sms_guard.request_recovery(STATE,doc,recovery_mode,worker_locked=True,support=support)
   else:
+   raw=await resolve_unassigned_documents(raw,sms_only=sms_only,preview=preview)
    raw=await refresh_pending_attachment_sync(raw,preview)
    if not preview and raw.get('sms_page_deadlines'):
     await resume_page_deadlines(raw)
@@ -1182,12 +1278,33 @@ def write_health(data,attempted,service,sms_only=False):
  archived=[e for e in events if e.get('merged_into') or e.get('calendar_removed_by_receipt_merge')]
  active=[e for e in events if not e.get('merged_into') and not e.get('calendar_removed_by_receipt_merge')]
  pending=[]
+ unassigned_all=[]
  for doc in docs:
+  if not doc.get('case_number'):
+   unassigned_all.append(doc)
+   pending.append({
+    'case_number':'',
+    'document_id':doc['id'],
+    'source':(doc.get('paths') or [''])[0],
+    'unassigned_case':True,
+    'issues':[doc.get('unassigned_issue') or '已下载材料缺少唯一核实的完整案号，尚未进入案件审查队列'],
+   })
+   continue
   decision=doc.get('decision',{});issues=list(dict.fromkeys(decision.get('unresolved',[])+doc.get('date_node_backfill_checks',[])))
   if decision.get('sms_calendar_policy'):
    _,issues=sms_plan.scheduling_checks(decision,doc.get('date_node_backfill_checks',[]))
   if issues:pending.append({'case_number':doc['case_number'],'document_id':doc['id'],'source':doc['paths'][0],'issues':issues})
  pending,sms_health=sms_guard.report_status(STATE,data,pending)
+ adm_state=sms_guard.read_json(STATE/'sms_model_admission.json',{})
+ sms_unassigned=[d['id'] for d in unassigned_all if sms_guard.within_policy(adm_state,d)]
+ sms_source_conflicts=sum(
+  1 for d in docs
+  if sms_guard.within_policy(adm_state,d)
+  and adm_state.get('claims',{}).get(sms_guard.identity(d),{}).get('status')=='completed'
+  and d.get('review_status')=='attention'
+ )
+ sms_health['unassigned_case_documents']=len(sms_unassigned)
+ sms_health['source_conflict_documents']=sms_source_conflicts
  saved_upcoming=sms_guard.recorded_upcoming(data)
  alerts=sms_guard.check_upcoming_calendar(pending+saved_upcoming,ledger.CALENDAR_DB,ledger.CALENDAR_NAME)
  pending_ids={r['document_id'] for r in pending}
@@ -1216,12 +1333,30 @@ def write_health(data,attempted,service,sms_only=False):
  upload_read_errors=sum(bool(e.get('upload_repair_last_error')) for e in active)
  if (upload_read_errors or any(upload_counts[s] for s in ('reserved','attempt_unconfirmed','readback_pending','protection_check_failed'))) and status in ('complete','pending'):
   status='attention'
+ if sms_only and sms_unassigned and status in ('complete','pending'):
+  status='attention'
+ if service.get('available') is False:
+  technical_status='model_unavailable'
+ elif sms_only:
+  counts=sms_health['claims']
+  if (counts.get('held') or sms_unassigned or notice_health.get('status')=='error'
+        or upload_read_errors or any(upload_counts[s] for s in ('reserved','attempt_unconfirmed','readback_pending','protection_check_failed'))):
+   technical_status='attention'
+  elif any(counts.get(k) for k in ('retry','queued','claimed')):
+   technical_status='pending'
+  else:
+   technical_status='ok'
+ else:
+  technical_status='pending' if review.get('pending',0) or review.get('ready',0) else ('attention' if unassigned_all else 'ok')
+ sms_health['technical_status']=technical_status if sms_only else ('ok' if not sms_unassigned and not sms_health['claims'].get('held') else 'attention')
  atomic(STATE/'workflow_health.json',{
   'last_run':datetime.now(TZ).isoformat(),'cases_attempted':attempted,'scope':'court_sms' if sms_only else 'all',
   'codex_required':False,'codex_gui_required':False,'codex_cli_required':sms_only or service.get('service')=='codex-cli',
   'model':service.get('model','gpt-6.1-sol' if sms_only else MODEL_NAME),
   'reasoning_effort':service.get('reasoning_effort','max' if sms_only else MODEL_EFFORT),
-  'status':status,'model_service':service,'independent_model_service':independent_service,'sms':sms_health,
+  'status':status,'technical_status':technical_status,'source_conflict_documents':sms_source_conflicts,
+  'unassigned_case_documents':len(unassigned_all),
+  'model_service':service,'independent_model_service':independent_service,'sms':sms_health,
   'documents':len(docs),'ocr':dict(Counter(d['ocr_status'] for d in docs)),'review':review,
   'calendar_receipts':len(active),'archived_receipt_aliases':len(archived),
   'attachment_upload_recovery':{'counts':dict(upload_counts),'inspection_errors':upload_read_errors},

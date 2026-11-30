@@ -20,9 +20,17 @@ from court_schedule_notices import parse_notice
 
 TZ = timezone(timedelta(hours=8))
 EPOCH = datetime(2001, 1, 1, tzinfo=timezone.utc)
-URI = re.compile(r'https?://[^\s<>【】，。；、]+', re.I)
-SECRET = re.compile(r'(?:校验码|验证码|提取码|密码|口令|访问码|签收码|查询码|证件号|银行账号|联系电话|手机号码|身份证号)')
+URI = re.compile(r'https?://[^\s<>【】，。；、]+|(?<![A-Za-z0-9_.-])(?:[A-Za-z0-9-]+\.)+(?:gov\.cn|com\.cn|cn|com|net|org)/[A-Za-z0-9_./?=&%#-]+', re.I)
+SECRET = re.compile(r'(?:校验码|验证码|提取码|密码|口令|访问码|签收码|查询码|庭审码|证件号|银行账号|联系电话|手机号码|身份证号)')
+PAREN_SECRET = re.compile(r'[（(][^（）()\n]{0,24}(?:校验码|验证码|提取码|密码|口令|访问码|签收码|查询码|庭审码|证件号|银行账号|联系电话|手机号码|身份证号|咨询电话)[^（）()\n]{0,36}[）)]')
+LABELLED_SECRET_VALUE = re.compile(
+    r'(?:校验码|验证码|提取码|密码|口令|访问码|签收码|查询码|庭审码|证件号|银行账号|联系电话|手机号码|身份证号|咨询电话)'
+    r'(?:为|是|[：:])?\s*(?:0\d{2,3}-\d{7,8}|[A-Za-z0-9-]{4,32})(?![A-Za-z0-9年月日时分点])'
+)
+BARE_LONG_DIGITS = re.compile(r'(?<!\d)(?:0\d{2,3}-\d{7,8}|\d{11,32}[Xx]?)(?!\d)')
 CASE = re.compile(r'[（(]\s*(20\d{2})\s*[）)]\s*([\u3400-\u9fffA-Za-z0-9\s]{3,30}?号)')
+ORIGIN_CASE = re.compile(r'原案案号[：:]?\s*[（(]\s*(20\d{2})\s*[）)]\s*([\u3400-\u9fffA-Za-z0-9\s]{3,30}?号)')
+AUX_CASE = re.compile(r'委鉴|评估|执保|财保')
 DATE = r'(20\d{2})(?:年|[-/.])(\d{1,2})(?:月|[-/.])(\d{1,2})日?'
 ACTION = r'(?:提交|提出|递交|办理|预缴|预交|缴纳|交纳|补充|补交|完成|履行|支付|提供|答复|回复|反馈|签署|签字|确认|举证|申报)'
 CLOCK = r'(?:(上午|下午|中午|晚上|凌晨)?(\d{1,2})(?:[:：](\d{2})|[时点](?:(\d{1,2})分?|整)?))'
@@ -33,6 +41,12 @@ RESULT = re.compile(r'(?:已出具鉴定结果|鉴定结果已(?:经)?出具|已
 CONDITION = re.compile(r'(?:如(?:果)?|若|倘|仅当|对于|对[^，,。]{1,18}有异议)[^。；;！？]{0,65}$')
 MATERIAL = re.compile(r'缴费通知书|交纳诉讼费(?:用)?通知书|举证通知书|立案通知书|受理通知书|判决书|裁定书|鉴定意见书|开庭通知书|传票|调解书')
 CHANGE = re.compile(r'取消|撤销|改期|更改|原定|延期|暂缓|另行通知|作废|暂定|拟于')
+FREEZE_SPAN = re.compile(r'(冻结|查封|扣押)(?:时间|期限)?自\s*'+DATE+r'\s*至\s*'+DATE)
+RENEW_BEFORE = re.compile(
+    r'请(?:在|于)?(?:上述|该)?(?:冻结|查封|扣押)?(?:期满|到期|届满)前(一个月|1个月|\d{1,3}(?:日|天))(?:内)?'
+    r'(?:向本院)?((?:递交|提交|申请|办理)[\u3400-\u9fff]{0,12}(?:续冻|续封|续保)(?:申请(?:书)?|材料)?)'
+)
+APPLY_INSPECTION = re.compile(r'申请(?:在|于)\s*'+DATE+r'.{0,24}(?:现场勘验|现场鉴定|勘验|鉴定)')
 SOURCE = '法院短信来源：'
 SMS_MARK = '法院短信事项ID：'
 DOC_MARK = '法院材料事项ID：'
@@ -49,32 +63,61 @@ def digest(text):
 
 
 def source_case(text, normalized):
-    # Never bind a multiple-case message to its first case.
+    # Bind a single case, or an explicitly labelled original case paired only with an auxiliary appraisal/preservation ID.
     cases = {f'（{year}）'+compact(suffix) for year, suffix in CASE.findall(text)}
-    return normalized if len(cases) == 1 and normalized in cases else None
+    if len(cases) == 1:
+        return normalized if normalized in cases else None
+    if len(cases) == 2:
+        origins = {f'（{year}）'+compact(suffix) for year, suffix in ORIGIN_CASE.findall(text)}
+        others = cases - origins
+        if len(origins) == 1 and len(others) == 1 and AUX_CASE.search(next(iter(others))):
+            origin = next(iter(origins))
+            return origin if normalized in (origin, next(iter(others))) else None
+    return None
+
+
+def subtract_months_or_days(iso_day, spec):
+    import calendar
+    base = datetime.fromisoformat(iso_day).date()
+    if spec in ('一个月', '1个月'):
+        year = base.year if base.month > 1 else base.year - 1
+        month = base.month - 1 if base.month > 1 else 12
+        day = min(base.day, calendar.monthrange(year, month)[1])
+        return f'{year:04d}-{month:02d}-{day:02d}'
+    days = int(re.match(r'\d+', spec).group())
+    return (base - timedelta(days=days)).isoformat()
 
 
 def logical_action(text):
     for pattern, label in ((r'提交异议|提出异议|异议提交|鉴定.*异议', '提交异议'),
+                           (r'续冻|续封|续保', '递交书面续冻'),
+                           (r'冻结届满|查封届满|扣押届满', compact(text)),
                            (r'提交证据|举证', '举证'), (r'(?:缴纳|预交|交纳|预缴).*费', '缴费')):
         if re.search(pattern, text):
             return label
     return compact(text).strip('。；，, ')
 
 
+def _strip_local_secrets(segment):
+    s = PAREN_SECRET.sub('', segment)
+    s = re.sub(r'^\s*' + LABELLED_SECRET_VALUE.pattern + r'\s*[，,；;：:]?\s*', '', s)
+    s = re.sub(r'\s*[，,；;]?\s*' + LABELLED_SECRET_VALUE.pattern + r'\s*$', '', s)
+    s = LABELLED_SECRET_VALUE.sub('', s)
+    s = re.sub(r'\s*[，,]?\s*' + BARE_LONG_DIGITS.pattern + r'\s*', '', s)
+    if SECRET.search(s):
+        s = re.sub(r'[^，,。！？；;\n]*' + SECRET.pattern + r'[^，,。！？；;\n]*', '', s)
+    return re.sub(r'[，,]{2,}', '，', s).strip('，, ')
+
+
 def source_lines(text):
-    # Remove only credential-bearing clauses. Keep neighbouring dates and their
-    # exact punctuation so a source quotation can be located in the native SMS.
+    # Remove credential/phone tokens locally while preserving dates and conditions in the same clause.
     safe = URI.sub('。', text)
-    safe = re.sub(r'(?:校验码|验证码|提取码|访问码|签收码|查询码)(?:为|是|[：:])?\s*[A-Za-z0-9]{4,10}(?![A-Za-z0-9])', '。', safe)
-    sensitive = re.compile(r'[^，,。！？；;\n]*(?:' + SECRET.pattern
-                           + r'|\d{11,})[^，,。！？；;\n]*')
-    safe = sensitive.sub('。', safe)
     lines = []
-    # Court messages often put the consequence after the instruction, or give
-    # two independently dated instructions separated only by a comma.
     instruction = r'(?:请(?:您|你方)?|应当|须|应|务必)?(?:在|于|最迟于|不迟于)20\d{2}'
-    for sentence in re.split(r'[。！？；;\n]', safe):
+    for raw_sentence in re.split(r'[。！？；;\n]', safe):
+        sentence = _strip_local_secrets(raw_sentence)
+        if not sentence:
+            continue
         parts = re.split(r'([，,])', sentence.strip('，, '))
         current = parts[0]
         for separator, clause in zip(parts[1::2], parts[2::2]):
@@ -141,6 +184,31 @@ def classify(body, case, received, generic=False):
             continue
         if CHANGE.search(clean):
             issues.append('原文含变更或暂定日期')
+            continue
+        if APPLY_INSPECTION.search(clean) and not re.search(r'(?:本院|法院)(?:定于|兹定于|安排于)', clean):
+            if not receipt:
+                receipt = '收到法院鉴定勘验相关通知'
+            issues.append('原文系申请日期而非法院已确定排期，待正式排期确认')
+            continue
+        freeze = FREEZE_SPAN.search(clean)
+        if freeze:
+            try:
+                kind_word, y1, m1, d1, y2, m2, d2 = freeze.groups()
+                _ = date_value(y1, m1, d1)
+                end_day = date_value(y2, m2, d2)
+                quote = clean[:145]
+                subject_prefix = '账户' if '账户' in clean else '财产'
+                nodes.append(dict(kind='boundary', day=end_day, action=f'{kind_word}届满',
+                                  quote=quote, caption=f'{subject_prefix}{kind_word}届满（见短信原文）', conditional=False))
+                renew = RENEW_BEFORE.search(clean)
+                if renew:
+                    offset_spec, renew_act = renew.groups()
+                    renew_day = subtract_months_or_days(end_day, offset_spec)
+                    label = logical_action(renew_act)
+                    nodes.append(dict(kind='boundary', day=renew_day, action=label,
+                                      quote=quote, caption=f'{label}（见短信原文）', conditional=False))
+            except ValueError:
+                issues.append('短信冻结日期异常')
             continue
         matched = DIRECT.search(clean)
         ending = END_DATE.search(clean) if not matched else None
@@ -353,6 +421,12 @@ def reconcile(root, jobs, db_path, decode, is_court, normalize, supported, *, pr
             continue
         msg=job['message']; stamp=msg.get('date')
         record=items.get(key)
+        if job.get('split_merged_into') and not (preview or verify or subset or force):
+            if not record or record.get('status') != 'document_workflow':
+                items[key] = {'source_rowid': int(key), 'status': 'document_workflow',
+                              'split_merged_into': job['split_merged_into'], 'plans': [], 'receipts': {}, 'source_issue': ''}
+                guard.atomic(path, queue)
+            continue
         if record and not (preview or verify or subset or force):
             if record.get('status') in ('complete','document_workflow','source_review') and not (record.get('generic') and job.get('status') in ('manual','retry') and record.get('status')=='document_workflow'):
                 continue

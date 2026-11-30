@@ -3,9 +3,12 @@
 const fs=require('fs'),os=require('os'),path=require('path'),cp=require('child_process'),crypto=require('crypto');
 const CLI=process.env.COURT_CODEX_CLI||'/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex';
 const VERIFIED_CLI_VERSION='0.171.0-alpha.13.2';
-const MODEL='gpt-6.1-sol',EFFORT='max',TIMEOUT_MS=1800000,MAX_OUTPUT_BYTES=16*1024*1024;
+const MIN_CLI_VERSION=[0,167,0];
+const DEFAULT_VERSION_CACHE=path.join(process.env.COURT_STATE_DIR||path.join(os.homedir(),'Library','Application Support','CourtSMSMonitor'),'verified_cli_version.json');
+const MODEL='gpt-6.1-sol',EFFORT='max',TIMEOUT_MS=1800000,PROBE_TIMEOUT_MS=120000,MAX_OUTPUT_BYTES=16*1024*1024;
 const DISABLED=['shell_tool','apps','browser_use','browser_use_external','browser_use_full_cdp_access','computer_use','in_app_browser','plugins','remote_plugin','multi_agent','multi_agent_v2','hooks','memories','chronicle','shell_snapshot','view_image','image_generation','skill_search','skill_mcp_dependency_install','workspace_dependencies','artifact','code_mode','code_mode_host','goals','tool_suggest','auth_elicitation','sleep_tool','request_permissions_tool'];
 const CLOSED_CODE_MODE='Code Mode is unavailable because code-mode host is disabled.';
+const CLOSED_DISABLED_FEATURE=/^[A-Za-z0-9 _-]+ is unavailable because [a-z0-9_-]+ is disabled\.(?: [A-Za-z0-9 _-]+ will fail closed;[^\r\n]*)?$/;
 const SKIP_SKILL_DISCOVERY_WARNING=/^Under-development features enabled: skip_host_skill_discovery\. Under-development features are incomplete and may behave unpredictably\. To suppress this warning, set `suppress_unstable_features_warning = true` in [^\r\n]+\/config\.toml\.$/;
 const INSTRUCTIONS=`You are a structured document-review component invoked by a trusted local workflow.
 Use only the supplied workflow request and conversation history. Do not invoke any native CLI tools, read files, browse, create artifacts, contact services, or ask the user for input.
@@ -45,12 +48,47 @@ function childEnvironment(source=process.env){
  for(const key of ['HOME','PATH','TMPDIR','USER','LOGNAME','SHELL','LANG','LC_ALL','HTTPS_PROXY','HTTP_PROXY','NO_PROXY','SSL_CERT_FILE','SSL_CERT_DIR','CODEX_HOME'])if(source[key])env[key]=source[key];
  return env;
 }
-function verifyCliVersion(versionRunner=cp.execFileSync){
+function parseCliSemver(version){
+ const m=/^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$/.exec(version||'');
+ if(!m)return null;
+ return [Number(m[1]),Number(m[2]),Number(m[3])];
+}
+function versionAtLeast(parsed,min){
+ for(let i=0;i<3;i++){if(parsed[i]>min[i])return true;if(parsed[i]<min[i])return false;}
+ return true;
+}
+function binaryDigest(cliPath=CLI){
+ try{return crypto.createHash('sha256').update(fs.readFileSync(cliPath)).digest('hex');}
+ catch{return null;}
+}
+function readVersionCache(cachePath,expectedVersion,cliSha){
+ if(!cachePath)return false;
+ try{
+  const saved=JSON.parse(fs.readFileSync(cachePath,'utf8'));
+  return Boolean(saved&&saved.schema_version===1&&saved.cli_version===expectedVersion&&saved.contract_verified===true&&(!cliSha||!saved.cli_sha256||saved.cli_sha256===cliSha));
+ }catch{return false;}
+}
+function writeVersionCache(cachePath,cliVersion,cliSha){
+ if(!cachePath)return;
+ try{
+  fs.mkdirSync(path.dirname(cachePath),{recursive:true});
+  const tmp=cachePath+'.tmp-'+process.pid+'-'+Date.now();
+  fs.writeFileSync(tmp,JSON.stringify({schema_version:1,cli_version:cliVersion,cli_sha256:cliSha,contract_verified:true,verified_at:new Date().toISOString()},null,2),{mode:0o600});
+  fs.renameSync(tmp,cachePath);
+ }catch{}
+}
+function verifyCliVersion(versionRunner=cp.execFileSync,{allowNewer=false,versionCachePath=null,cliSha=null}={}){
  let output;
  try{output=versionRunner(CLI,['--version'],{encoding:'utf8',timeout:5000,env:childEnvironment(),stdio:['ignore','pipe','pipe']});}
  catch{throw new GptError('MODEL_GPT_RUNTIME','runtime_unavailable');}
- if(String(output).trim()!=='codex-cli '+VERIFIED_CLI_VERSION)throw new GptError('MODEL_GPT_CONFIG','configuration_rejected',{configuration_stage:'cli_version_gate',expected_cli_version:VERIFIED_CLI_VERSION});
- return VERIFIED_CLI_VERSION;
+ const trimmed=String(output).trim();
+ if(!trimmed.startsWith('codex-cli '))throw new GptError('MODEL_GPT_CONFIG','configuration_rejected',{configuration_stage:'cli_version_gate',expected_cli_version:VERIFIED_CLI_VERSION});
+ const actual=trimmed.slice('codex-cli '.length).trim();
+ if(actual===VERIFIED_CLI_VERSION)return {version:actual,needsProbe:false};
+ const parsed=parseCliSemver(actual);
+ if(!parsed||!versionAtLeast(parsed,MIN_CLI_VERSION)||!allowNewer)throw new GptError('MODEL_GPT_CONFIG','configuration_rejected',{configuration_stage:'cli_version_gate',expected_cli_version:VERIFIED_CLI_VERSION});
+ if(readVersionCache(versionCachePath,actual,cliSha))return {version:actual,needsProbe:false};
+ return {version:actual,needsProbe:true};
 }
 function classifyFailure(text){
  // This text is examined in memory only, never emitted verbatim or persisted.
@@ -72,6 +110,7 @@ function inspectEvents(raw){
   if(event.item){
    if(event.item.type==='error'){
     if(typeof event.item.message==='string'&&event.item.message.startsWith(CLOSED_CODE_MODE))warnings.push('code_mode_host_disabled_fail_closed');
+    else if(typeof event.item.message==='string'&&CLOSED_DISABLED_FEATURE.test(event.item.message))warnings.push('disabled_feature_fail_closed');
     else if(typeof event.item.message==='string'&&SKIP_SKILL_DISCOVERY_WARNING.test(event.item.message))warnings.push('host_skill_discovery_disabled_unstable');
     else throw classifyFailure(JSON.stringify(event.item));
    }else if(!['agent_message','reasoning'].includes(event.item.type))throw new GptError('MODEL_GPT_BAD_RESPONSE','native_tool_blocked');
@@ -80,9 +119,9 @@ function inspectEvents(raw){
  if(!completed)throw new GptError('MODEL_GPT_BAD_RESPONSE','invalid_response');
  return {usage,warnings:[...new Set(warnings)],native_tool_calls:0};
 }
-function decodeEnvelope(envelope,tools,audit){
+function decodeEnvelope(envelope,tools,audit,cliVersion=VERIFIED_CLI_VERSION){
  if(!envelope||Object.keys(envelope).sort().join(',')!=='final_text,kind,tool_calls'||!Array.isArray(envelope.tool_calls)||typeof envelope.final_text!=='string')throw new GptError('MODEL_GPT_BAD_RESPONSE','invalid_response');
- const runtime={service:'codex-cli',model:MODEL,reasoning_effort:EFFORT,cli_version:VERIFIED_CLI_VERSION,ephemeral:true,native_tool_calls:audit.native_tool_calls,warnings:audit.warnings};
+ const runtime={service:'codex-cli',model:MODEL,reasoning_effort:EFFORT,cli_version:cliVersion,ephemeral:true,native_tool_calls:audit.native_tool_calls,warnings:audit.warnings};
  if(envelope.kind==='final'){
   if(envelope.tool_calls.length||!envelope.final_text.trim())throw new GptError('MODEL_GPT_BAD_RESPONSE','invalid_response');
   try{const final=JSON.parse(envelope.final_text);if(!final||typeof final!=='object'||Array.isArray(final))throw Error();}catch{throw new GptError('MODEL_GPT_BAD_RESPONSE','invalid_response');}
@@ -121,20 +160,44 @@ function runChild(args,prompt,root,{spawnImpl=cp.spawn,timeoutMs=TIMEOUT_MS}={})
   child.stdin.on('error',()=>{});child.stdin.end(prompt);
  });
 }
+async function probeCliContract(cliVersion,options={}){
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'court-gpt-probe-'));
+ try{
+  fs.writeFileSync(path.join(root,'schema.json'),JSON.stringify(outputSchema([])),{mode:0o600});
+  const probeReq={system:'Sandbox contract self-check. Do not use any native tools. Return {"contract_ok":true}.',messages:[{role:'user',content:'Return {"contract_ok":true}'}],tools:[]};
+  const prompt=INSTRUCTIONS+'\n\nWORKFLOW_REQUEST_JSON\n'+JSON.stringify(probeReq);
+  const raw=await runChild(cliArgs(root),prompt,root,{...options,timeoutMs:options.probeTimeoutMs??PROBE_TIMEOUT_MS});
+  const audit=inspectEvents(raw);
+  let envelope;try{envelope=JSON.parse(fs.readFileSync(path.join(root,'answer.json'),'utf8'));}catch{throw new GptError('MODEL_GPT_CONFIG','configuration_rejected',{configuration_stage:'cli_contract_probe'});}
+  decodeEnvelope(envelope,[],audit,cliVersion);
+ }catch(err){
+  if(err instanceof GptError&&['MODEL_GPT_AUTH','MODEL_GPT_QUOTA','MODEL_GPT_RATE_LIMIT','MODEL_GPT_TIMEOUT','MODEL_GPT_TRANSPORT'].includes(err.code))throw err;
+  throw new GptError('MODEL_GPT_CONFIG','configuration_rejected',{configuration_stage:'cli_contract_probe'});
+ }finally{fs.rmSync(root,{recursive:true,force:true});}
+}
 async function requestModel(request,options={}){
- const tools=validateRequest(request);verifyCliVersion(options.versionRunner);
+ const tools=validateRequest(request);
+ const autoProbe=options.autoVerifyNewVersion!==undefined?Boolean(options.autoVerifyNewVersion):!options.versionRunner;
+ const cachePath=options.versionCachePath!==undefined?options.versionCachePath:(autoProbe?DEFAULT_VERSION_CACHE:null);
+ const cliSha=options.cliSha!==undefined?options.cliSha:(autoProbe?binaryDigest():null);
+ const gate=verifyCliVersion(options.versionRunner,{allowNewer:autoProbe,versionCachePath:cachePath,cliSha});
+ const cliVersion=typeof gate==='string'?gate:gate.version;
+ if(gate.needsProbe){
+  await probeCliContract(cliVersion,options);
+  writeVersionCache(cachePath,cliVersion,cliSha);
+ }
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'court-gpt-'));
  try{
   fs.writeFileSync(path.join(root,'schema.json'),JSON.stringify(outputSchema(tools)),{mode:0o600});
   const prompt=INSTRUCTIONS+'\n\nWORKFLOW_REQUEST_JSON\n'+JSON.stringify({system:request.system??'',messages:request.messages,tools});
   const raw=await runChild(cliArgs(root),prompt,root,options),audit=inspectEvents(raw);
   let envelope;try{envelope=JSON.parse(fs.readFileSync(path.join(root,'answer.json'),'utf8'));}catch{throw new GptError('MODEL_GPT_BAD_RESPONSE','invalid_response');}
-  return decodeEnvelope(envelope,tools,audit);
+  return decodeEnvelope(envelope,tools,audit,cliVersion);
  }finally{fs.rmSync(root,{recursive:true,force:true});}
 }
 function failureOutput(error){
  const safe=error instanceof GptError?error:new GptError('MODEL_GPT_TRANSPORT','transport_unavailable');
  return safe.code+'\nMODEL_DIAGNOSTIC '+JSON.stringify(safe.diagnostic);
 }
-module.exports={MODEL,EFFORT,TIMEOUT_MS,CLI,VERIFIED_CLI_VERSION,DISABLED,INSTRUCTIONS,validateRequest,outputSchema,cliArgs,childEnvironment,verifyCliVersion,classifyFailure,inspectEvents,decodeEnvelope,requestModel,failureOutput,GptError};
+module.exports={MODEL,EFFORT,TIMEOUT_MS,CLI,VERIFIED_CLI_VERSION,MIN_CLI_VERSION,DEFAULT_VERSION_CACHE,DISABLED,INSTRUCTIONS,validateRequest,outputSchema,cliArgs,childEnvironment,parseCliSemver,verifyCliVersion,probeCliContract,classifyFailure,inspectEvents,decodeEnvelope,requestModel,failureOutput,GptError};
 if(require.main===module)(async()=>{let request;try{request=JSON.parse(fs.readFileSync(0,'utf8'));}catch{throw new GptError('MODEL_GPT_BAD_RESPONSE','invalid_request');}process.stdout.write(JSON.stringify(await requestModel(request)));})().catch(error=>{process.stderr.write(failureOutput(error));process.exitCode=1;});

@@ -22,12 +22,42 @@ class NoticeClauseTest(unittest.TestCase):
         direction = '请在2098年12月8日前提交异议'
         for text in (direction+'，验证码667788。', '验证码667788，'+direction,
                      '提取码为ABCD77'+direction, direction+'验证码为ABCD77',
-                     direction+'，联系电话12345678901。'):
+                     direction+'，联系电话12345678901。',
+                     direction+'（联系电话：0571-88888888）。',
+                     direction+'（联系电话13800138000）。'):
             with self.subTest(text=text):
                 receipt, boundary = items(text)
                 self.assertEqual((receipt['kind'], boundary['kind']), ('receipt', 'boundary'))
                 self.assertTrue(boundary['source_line'].endswith(direction+'。'))
+                self.assertNotIn('8888', boundary['source_line'])
+                self.assertNotIn('13800', boundary['source_line'])
                 self.assertTrue(boundary['all_day'])
+
+    def test_remote_hearing_and_bare_shortlink_redaction(self):
+        text = f'【云庭平台】测试人，{CASE}定于：2098-11-13 09:00远程开庭，庭审码：AB12CD。请务必提前访问example.cn/B/synthetic 查看庭审须知——某铁路运输法院通知'
+        appointment, = items(text)
+        self.assertEqual(appointment['kind'], 'appointment')
+        self.assertEqual(appointment['start'], '2098-11-13T09:00:00+08:00')
+        self.assertEqual(appointment['location'], '远程开庭')
+        self.assertNotIn('AB12CD', appointment['source_line'])
+        self.assertNotIn('example.cn', appointment['source_line'])
+
+    def test_appraisal_origin_case_and_application_vs_scheduled(self):
+        from sms_notice_calendar import source_case
+        msg = f'【测试区人民法院】(2098)测0101委鉴字第12号：某检测机构申请在2098年11月09日进行现场勘验，请知晓。（原案案号：{CASE}）'
+        self.assertEqual(source_case(msg, CASE), CASE)
+        nodes, issue = classify(msg, CASE, RECEIVED, generic=True)
+        self.assertEqual([n['kind'] for n in nodes], ['receipt'])
+        self.assertIn('申请日期', issue)
+
+    def test_account_freeze_expiry_and_advance_renewal(self):
+        msg = f'【测试区人民法院】本院执行申请一案，执行案号{CASE}，冻结被执行人名下账户，冻结时间自2098年3月30日至2099年2月28日，请在冻结到期前一个月向本院递交书面续冻。'
+        receipt, expiry, renewal = items(msg)
+        self.assertEqual(receipt['kind'], 'receipt')
+        self.assertEqual((expiry['kind'], expiry['date']), ('boundary', '2099-02-28'))
+        self.assertEqual((renewal['kind'], renewal['date'], renewal['action']), ('boundary', '2099-01-28', '递交书面续冻'))
+        self.assertEqual(expiry['alarm_minutes'], -10080)
+        self.assertEqual(renewal['alarm_minutes'], -10080)
 
     def test_split_condition(self):
         for punctuation in ('。', '，', ','):
