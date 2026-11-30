@@ -142,9 +142,13 @@ def run_guarded_ocr(command, timeout=240):
                 if time.monotonic()-started>timeout:raise TimeoutError('OCR超时')
                 time.sleep(1)
         except BaseException:
-            os.killpg(process.pid,signal.SIGTERM)
+            try:os.killpg(process.pid,signal.SIGTERM)
+            except (ProcessLookupError,PermissionError):pass
             try:process.wait(timeout=5)
-            except subprocess.TimeoutExpired:os.killpg(process.pid,signal.SIGKILL);process.wait()
+            except subprocess.TimeoutExpired:
+                try:os.killpg(process.pid,signal.SIGKILL)
+                except (ProcessLookupError,PermissionError):pass
+                process.wait()
             raise
         out.seek(0);err.seek(0)
         return subprocess.CompletedProcess(command,process.returncode,out.read(),err.read())

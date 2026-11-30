@@ -39,9 +39,12 @@ time.sleep(30)
 def running(pid):
     try:
         os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         return False
+    ps = subprocess.run(['/bin/ps', '-o', 'state=', '-p', str(pid)],
+                        stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    state = ps.stdout.strip()
+    return bool(state) and not state.startswith('Z')
 
 
 class ModelProcessGroup(unittest.TestCase):
@@ -103,7 +106,7 @@ class ModelProcessGroup(unittest.TestCase):
                 if group and group != os.getpgrp():
                     try:
                         os.killpg(group, signal.SIGKILL)
-                    except ProcessLookupError:
+                    except (ProcessLookupError, PermissionError):
                         pass
 
     def test_timeout_terminates_real_child_and_grandchild(self):

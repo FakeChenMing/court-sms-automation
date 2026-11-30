@@ -35,13 +35,14 @@ def run_model_bridge(command,input,timeout,env,capture_output=True,text=True):
   stdout,stderr=process.communicate(input,timeout=timeout)
  except BaseException:
   try:os.killpg(process.pid,signal.SIGTERM)
-  except ProcessLookupError:pass
+  except (ProcessLookupError,PermissionError):pass
   try:process.communicate(timeout=5)
   except subprocess.TimeoutExpired:pass
   # A descendant can outlive the bridge after closing inherited pipes.
   # End any remaining members even when communicate already returned.
+  # On macOS XNU, killpg returns EPERM when only unreaped SZOMB zombies remain.
   try:os.killpg(process.pid,signal.SIGKILL)
-  except ProcessLookupError:pass
+  except (ProcessLookupError,PermissionError):pass
   process.communicate(timeout=5)
   raise
  return subprocess.CompletedProcess(command,process.returncode,stdout,stderr)
@@ -1231,7 +1232,7 @@ async def run(max_cases=8,preview=False,selected=None,sms_only=False,recover_doc
   except BlockingIOError:
    if recover_document:raise RuntimeError('文书工作流正在运行，请稍后恢复指定文书')
    return
-  sms_guard.record_loaded(STATE,'worker','sms-calendar-independent-items-20261130-v8')
+  sms_guard.record_loaded(STATE,'worker','sms-calendar-independent-items-20261130-v9')
   raw=json.loads(ledger.LEDGER.read_text());groups=defaultdict(list)
   if recover_document:
    if not sms_only or preview or not recovery_mode:raise ValueError('定点恢复须指定短信模式、文书标识及恢复阶段')

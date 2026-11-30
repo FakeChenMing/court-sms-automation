@@ -73,7 +73,7 @@ COURT_ACTIVITY_RE = re.compile(
 SPLIT_TRAILER_RE = re.compile(
     r"(?:点击(?:下方)?链接(?:进行)?(?:查阅|查看)|文书详见[：:。]*\s*点击链接查阅|文书详见|链接(?:为|如下)|请点击|查阅|查看|详见)[：:]?$"
 )
-URL_RE = re.compile(r"https?://[^\s<>\"'，。；、（）【】]+")
+URL_RE = re.compile(r"https?://[A-Za-z0-9._~:/?#\[\]@!$&()*+,;=%-]+")
 SUMMONS_TIME_RE = re.compile(
     r"应到时间\s*(20\d{2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*"
     r"(上午|下午|中午|晚上|凌晨)?\s*(\d{1,2})\s*(?:[:：时])\s*(\d{1,2})\s*分?"
@@ -1734,7 +1734,7 @@ def main(notice_mode=None, rowids=None) -> int:
         except BlockingIOError:
             return 75 if notice_mode else 0
         if not notice_mode:
-            sms_model_guard.record_loaded(STATE_DIR,"monitor","sms-doc-and-notice-20261130-v5")
+            sms_model_guard.record_loaded(STATE_DIR,"monitor","sms-doc-and-notice-20261130-v6")
         try:
             state = load_state()
         except Exception as exc:

@@ -145,6 +145,12 @@ class RepairTests(unittest.TestCase):
    '502':{'status':'pending','message':{'rowid':502,'handle_id':9,'date':t0+1e9,'text':'补充材料请点击链接：https://zxfw.court.gov.cn/zxfw/#/pagesAjkj/app/wssd/index?qdbh=q8&sdbh=s8'}},
   }
   self.assertEqual(m.pair_split_court_messages(prefixed_url_jobs,self.root),[])
+  glued_cjk_suffix_jobs={
+   '511':{'status':'pending','message':{'rowid':511,'handle_id':9,'date':t0,'text':'【某区人民法院】请查收（2026）测01民初88号案件中你的送达文书。点击链接查阅：'}},
+   '512':{'status':'pending','message':{'rowid':512,'handle_id':9,'date':t0+1e9,'text':'https://zxfw.court.gov.cn/zxfw/#/pagesAjkj/app/wssd/index?qdbh=q8&sdbh=s8请查阅'}},
+  }
+  self.assertEqual(m.extract_urls(glued_cjk_suffix_jobs['512']['message']['text']),['https://zxfw.court.gov.cn/zxfw/#/pagesAjkj/app/wssd/index?qdbh=q8&sdbh=s8'])
+  self.assertEqual(m.pair_split_court_messages(glued_cjk_suffix_jobs,self.root),[])
   # Ambiguous two prefixes from same sender within 5s must NOT merge to prevent cross-case contamination
   ambig={
    '301':{'status':'pending','message':{'rowid':301,'handle_id':9,'date':t0,'text':'【某区人民法院】请查收（2026）测01民初1号送达文书。点击链接查阅：'}},
